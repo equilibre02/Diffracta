@@ -13,10 +13,10 @@
 - [x] Реализовать и прогнать `tests/test_stage1.py` на реальных файлах (`data/samples/`, `data/instruments/`) с проверкой математики пересчета и загрузкой гистограммы в реальный проект `.gpx` через `GSASIIscriptable`.
 
 ## Этап 2. Расчетный движок GSAS-II (`core/gsas_engine.py`)
-- [ ] Реализовать обертку над `GSASIIscriptable`: создание/загрузка `.gpx`, добавление 1 или нескольких фаз `.cif`, режимы **Le Bail** и **Rietveld**.
-- [ ] Реализовать управление параметрами по шагам (обрезка $2\theta$, фон Чебышева + фоновые пики для аморфного гало, Scale/QPA с ESD, ячейка, Zero-shift / опциональный Sample displacement, Size/Mustrain, SH/L, March-Dollase, атомные параметры $x, y, z, \text{frac}, U_{iso}/B_{iso}$).
-- [ ] Реализовать систему снапшотов Undo / Checkpoints в `workspace/history/`.
-- [ ] Написать и пройти автотест Этапа 2 (`tests/test_stage2.py`) на реальных данных ZIF-8.
+- [x] Реализовать обертку над `GSASIIscriptable`: создание/загрузка `.gpx`, добавление 1 или нескольких фаз `.cif`, режимы **Le Bail** и **Rietveld**.
+- [x] Реализовать управление параметрами по шагам (обрезка $2\theta$, фон Чебышева + фоновые пики для аморфного гало, Scale/QPA с ESD, ячейка, Zero-shift / опциональный Sample displacement, Size/Mustrain, SH/L, March-Dollase, атомные параметры $x, y, z, \text{frac}, U_{iso}/B_{iso}$).
+- [x] Реализовать систему снапшотов Undo / Checkpoints в `workspace/history/`.
+- [x] Написать и пройти автотест Этапа 2 (`tests/test_stage2.py`) на реальных данных ZIF-8.
 
 ## Этап 3. Научный справочник и «Критик» (`core/glossary.py`, `core/diagnostics.py`)
 - [ ] Наполнить `core/glossary.py` строгими научными карточками на русском языке (`physics`, `visual_cue`, `when_to_refine`, `risks_and_correlations`) для всех параметров и метрик ($R_{wp}, R_p, R_{exp}, GOF/\chi^2$).

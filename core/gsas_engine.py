@@ -1,0 +1,1435 @@
+"""Расчетный движок RietveldPilot поверх официального API GSAS-II (GSASIIscriptable).
+
+Принципы:
+- Никакой самописной математики Ритвельда и никаких заглушек.
+- Все расчеты ведутся в реальном файле проекта .gpx внутри ./workspace/<session_name>/.
+- Строгая защита от вырождения матрицы (Scale vs HAP Phase Fraction при 1 и >= 2 фазах).
+- Полные бэкапы .gpx перед каждым шагом (Undo / Rollback) и извлечение ESD/корреляций
+  напрямую из ковариационной матрицы GSAS-II.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import io
+import math
+import os
+import re
+import shutil
+import sys
+from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Optional
+
+import numpy as np
+
+from core.dron_parser import (
+    DEFAULT_INSTRUMENTS_DIR,
+    DEFAULT_WORKSPACE_DIR,
+    DiffractionData,
+    IRFConversionResult,
+    convert_irf_to_instprm,
+    create_default_instprm,
+    load_and_convert_diffraction_data,
+)
+
+# Константа перевода U_iso -> B_iso (B_iso = 8 * pi^2 * U_iso)
+EIGHT_PI_SQ: float = 8.0 * math.pi * math.pi
+
+_GSAS_MODULES_CACHE: Optional[tuple[Any, Any]] = None
+
+
+class EngineError(RuntimeError):
+    """Базовое исключение расчетного движка GSAS-II."""
+
+
+class RefinementError(EngineError):
+    """Ошибка выполнения уточнения GSAS-II (расходимость, SVD-сбой, ошибка ограничений)."""
+
+    def __init__(self, message: str, gsas_log: str = "") -> None:
+        super().__init__(message)
+        self.gsas_log = gsas_log
+
+
+def load_gsasii_scriptable() -> tuple[Any, Any]:
+    """Портативно подключает GSASIIscriptable и GSASIIstrMain из текущей conda-среды.
+
+    На Windows автоматически добавляет <sys.prefix>/Library/bin в PATH (для BLAS/LAPACK
+    в numpy.linalg) и регистрирует директории нативных DLL GSAS-II через os.add_dll_directory,
+    чтобы pyspg и pypowder загружались даже без предварительного `conda activate`.
+
+    Returns:
+        Кортеж (GSASIIscriptable, GSASIIstrMain).
+    """
+    global _GSAS_MODULES_CACHE
+    if _GSAS_MODULES_CACHE is not None:
+        return _GSAS_MODULES_CACHE
+
+    prefix = Path(sys.prefix)
+    gsas_root = prefix / "GSAS-II"
+    lib_bin = prefix / "Library" / "bin"
+
+    if os.name == "nt":
+        if lib_bin.exists():
+            current_path = os.environ.get("PATH", "")
+            path_parts = current_path.split(os.pathsep) if current_path else []
+            if str(lib_bin) not in path_parts:
+                os.environ["PATH"] = str(lib_bin) + os.pathsep + current_path
+
+        if hasattr(os, "add_dll_directory"):
+            candidate_dirs = [
+                lib_bin,
+                prefix / "Library" / "ucrt64" / "bin",
+                prefix / "Library" / "mingw-w64" / "bin",
+            ]
+            bin_root = gsas_root / "GSASII-bin"
+            if bin_root.exists():
+                candidate_dirs.extend(p for p in bin_root.iterdir() if p.is_dir())
+            for dll_dir in candidate_dirs:
+                if dll_dir.exists():
+                    os.add_dll_directory(str(dll_dir))
+
+    if gsas_root.exists() and str(gsas_root) not in sys.path:
+        sys.path.insert(0, str(gsas_root))
+
+    try:
+        from GSASII import GSASIIscriptable as G2sc
+        from GSASII import GSASIIstrMain as G2strMain
+        import pypowder  # noqa: F401
+        import pyspg  # noqa: F401
+    except Exception as exc:
+        raise EngineError(
+            f"Не удалось загрузить GSASIIscriptable и нативные бинарники GSAS-II (pyspg/pypowder): {exc}"
+        ) from exc
+
+    _GSAS_MODULES_CACHE = (G2sc, G2strMain)
+    return _GSAS_MODULES_CACHE
+
+
+@dataclass
+class ParamValue:
+    """Значение параметра с погрешностью (ESD) из ковариационной матрицы."""
+
+    value: float
+    esd: Optional[float] = None
+    refined: bool = False
+    var_name: Optional[str] = None
+
+
+@dataclass
+class CellParameters:
+    """Параметры элементарной ячейки фазы с погрешностями."""
+
+    a: ParamValue
+    b: ParamValue
+    c: ParamValue
+    alpha: ParamValue
+    beta: ParamValue
+    gamma: ParamValue
+    volume: ParamValue
+    space_group: str = ""
+    crystal_system: str = ""
+
+
+@dataclass
+class AtomInfo:
+    """Строка таблицы атомов фазы для UI и управления флагами уточнения."""
+
+    label: str
+    element: str
+    x: float
+    y: float
+    z: float
+    frac: float
+    adp_type: str  # "I" (isotropic) или "A" (anisotropic)
+    u_iso: float  # Uiso для "I" или эквивалентный Ueq для "A"
+    b_iso: float  # 8 * pi^2 * u_iso
+    u_aniso: Optional[list[float]] = None
+    mult: int = 1
+    refine_flags: str = ""
+    x_esd: Optional[float] = None
+    y_esd: Optional[float] = None
+    z_esd: Optional[float] = None
+    frac_esd: Optional[float] = None
+    u_iso_esd: Optional[float] = None
+
+
+@dataclass
+class BackgroundPeakInfo:
+    """Параметры фонового пика (BackPeak) для описания аморфного гало."""
+
+    index: int
+    pos: float
+    intensity: float
+    sigma: float
+    gamma: float
+    refine_pos: bool
+    refine_int: bool
+    refine_sig: bool
+    refine_gam: bool
+
+
+@dataclass
+class BraggReflection:
+    """Брэгговский рефлекс фазы для штрихов hkl на графике."""
+
+    h: int
+    k: int
+    l: int
+    mult: int
+    d_spacing: float
+    two_theta: float
+
+
+@dataclass
+class PhaseResults:
+    """Сводные результаты уточнения для одной кристаллической фазы."""
+
+    name: str
+    phase_id: int
+    space_group: str
+    active: bool
+    lebail: bool
+    cell: CellParameters
+    weight_fraction_pct: Optional[float]
+    weight_fraction_esd_pct: Optional[float]
+    hap_scale: ParamValue
+    size: ParamValue  # мкм (изотропный размер ОКР в GSAS-II)
+    mustrain: ParamValue  # 10^-6 (изотропные микродеформации в GSAS-II)
+    march_dollase: ParamValue
+    march_dollase_hkl: tuple[int, int, int]
+    atoms: list[AtomInfo] = field(default_factory=list)
+    reflections: list[BraggReflection] = field(default_factory=list)
+
+
+@dataclass
+class CorrelationPair:
+    """Пара сильно коррелирующих уточняемых параметров из ковариационной матрицы."""
+
+    var1: str
+    var2: str
+    correlation: float
+
+
+@dataclass
+class FitMetrics:
+    """Метрики качества полнопрофильного уточнения."""
+
+    rwp: Optional[float] = None
+    rp: Optional[float] = None
+    rexp: Optional[float] = None
+    gof: Optional[float] = None
+    chi2: Optional[float] = None  # приведенный chi^2 = GOF^2
+    chisq_total: Optional[float] = None  # полная сумма w*(Yobs - Ycalc)^2
+    n_obs: int = 0
+    n_vars: int = 0
+    converged: bool = False
+    max_shift_esd: Optional[float] = None
+
+
+@dataclass
+class CheckpointRecord:
+    """Запись в истории шагов уточнения (Undo / Checkpoints)."""
+
+    step_id: int
+    description: str
+    gpx_backup_path: Path
+    timestamp: str
+    rwp: Optional[float] = None
+    gof: Optional[float] = None
+    varied_params: list[str] = field(default_factory=list)
+
+
+@dataclass
+class RefinementResult:
+    """Полный структурированный результат состояния/шага уточнения."""
+
+    step_id: int
+    description: str
+    mode: str  # "rietveld" или "lebail"
+    metrics: FitMetrics
+    two_theta: np.ndarray
+    y_obs: np.ndarray
+    y_calc: np.ndarray
+    y_bkg: np.ndarray
+    y_diff: np.ndarray
+    limits: tuple[float, float]
+    zero: ParamValue
+    sample_displacement: ParamValue
+    sample_displacement_key: str  # "Shift" (Bragg-Brentano) или "DisplaceX" (Debye-Scherrer)
+    sh_l: ParamValue
+    histogram_scale: ParamValue
+    phases: dict[str, PhaseResults] = field(default_factory=dict)
+    high_correlations: list[CorrelationPair] = field(default_factory=list)
+    all_refined_params: dict[str, ParamValue] = field(default_factory=dict)
+    gsas_log: str = ""
+
+
+def _sanitize_session_name(name: str) -> str:
+    safe = re.sub(r"[^A-Za-z0-9._-]+", "_", name.strip()).strip("_")
+    return safe or "session"
+
+
+def _compute_ueq(u_aniso: list[float], cell: dict[str, float]) -> float:
+    """Вычисляет эквивалентный изотропный фактор Ueq из анизотропного тензора Uij (CIF/GSAS-II)."""
+    u11, u22, u33, u12, u13, u23 = [float(v) for v in u_aniso[:6]]
+    alpha = math.radians(float(cell.get("angle_alpha", 90.0)))
+    beta = math.radians(float(cell.get("angle_beta", 90.0)))
+    gamma = math.radians(float(cell.get("angle_gamma", 90.0)))
+
+    # Для ортогональных ячеек (кубическая, тетрагональная, орторомбическая) Ueq = (U11+U22+U33)/3
+    if (
+        abs(math.cos(alpha)) < 1e-6
+        and abs(math.cos(beta)) < 1e-6
+        and abs(math.cos(gamma)) < 1e-6
+    ):
+        return (u11 + u22 + u33) / 3.0
+
+    # Общий триклинный случай: Ueq = (1/3) * sum_i sum_j Uij * ai* * aj* * (ai . aj)
+    a = float(cell.get("length_a", 1.0))
+    b = float(cell.get("length_b", 1.0))
+    c = float(cell.get("length_c", 1.0))
+    ca, cb, cg = math.cos(alpha), math.cos(beta), math.cos(gamma)
+    g_mat = np.array(
+        [
+            [a * a, a * b * cg, a * c * cb],
+            [a * b * cg, b * b, b * c * ca],
+            [a * c * cb, b * c * ca, c * c],
+        ],
+        dtype=np.float64,
+    )
+    g_inv = np.linalg.inv(g_mat)
+    a_star = np.sqrt(np.diag(g_inv))
+    u_mat = np.array([[u11, u12, u13], [u12, u22, u23], [u13, u23, u33]], dtype=np.float64)
+    val = 0.0
+    for i in range(3):
+        for j in range(3):
+            val += u_mat[i, j] * a_star[i] * a_star[j] * g_mat[i, j]
+    return float(val / 3.0)
+
+
+class RietveldSession:
+    """Объектно-ориентированная обертка над GSASIIscriptable для пошагового уточнения PXRD."""
+
+    def __init__(
+        self,
+        session_name: str = "default_session",
+        workspace_root: Path = DEFAULT_WORKSPACE_DIR,
+    ) -> None:
+        self._g2sc, self._g2strmain = load_gsasii_scriptable()
+        self.session_name: str = _sanitize_session_name(session_name)
+        self.workspace_root: Path = Path(workspace_root)
+        self.session_dir: Path = self.workspace_root / self.session_name
+        self.history_dir: Path = self.session_dir / "history"
+        self.session_dir.mkdir(parents=True, exist_ok=True)
+        self.history_dir.mkdir(parents=True, exist_ok=True)
+
+        self.gpx_path: Path = self.session_dir / "project.gpx"
+        self.gpx: Any = None
+        self.hist: Any = None
+        self.diffraction_data: Optional[DiffractionData] = None
+        self.inst_conversion: Optional[IRFConversionResult] = None
+        self.instprm_path: Optional[Path] = None
+
+        self._mode: str = "rietveld"  # "rietveld" или "lebail"
+        self._refine_scale: bool = True
+        self._step_counter: int = 0
+        self._history: list[CheckpointRecord] = []
+
+    # ------------------------------------------------------------------
+    # Инициализация проекта и загрузка данных
+    # ------------------------------------------------------------------
+    def _require_project(self) -> None:
+        if self.gpx is None or self.hist is None:
+            raise EngineError("Сессия не инициализирована. Сначала вызовите load_data().")
+
+    def load_data(
+        self,
+        data_path: Path,
+        irf_path: Optional[Path] = None,
+        instprm_path: Optional[Path] = None,
+        max_cycles: int = 10,
+    ) -> DiffractionData:
+        """Загружает экспериментальную дифрактограмму и приборный профиль в новый проект .gpx."""
+        data_file = Path(data_path)
+        self.diffraction_data = load_and_convert_diffraction_data(
+            data_file,
+            workspace_dir=self.session_dir,
+        )
+        assert self.diffraction_data.converted_path is not None
+
+        if instprm_path is not None:
+            src_inst = Path(instprm_path)
+            if not src_inst.exists():
+                raise FileNotFoundError(f"Файл .instprm не найден: {src_inst}")
+            dst_inst = self.session_dir / src_inst.name
+            shutil.copy2(src_inst, dst_inst)
+            self.instprm_path = dst_inst
+            self.inst_conversion = None
+        elif irf_path is not None:
+            self.inst_conversion = convert_irf_to_instprm(
+                irf_path=Path(irf_path),
+                workspace_dir=self.session_dir,
+                radiation_override=self.diffraction_data.radiation,
+            )
+            self.instprm_path = self.inst_conversion.output_path
+        else:
+            default_prm = create_default_instprm(
+                workspace_dir=self.session_dir,
+                instruments_dir=DEFAULT_INSTRUMENTS_DIR,
+                radiation_override=self.diffraction_data.radiation,
+            )
+            self.instprm_path = default_prm.output_path
+            self.inst_conversion = None
+
+        # Создаем чистый проект .gpx
+        if self.gpx_path.exists():
+            self.gpx_path.unlink()
+        for old_bak in self.history_dir.glob("*.gpx"):
+            old_bak.unlink()
+
+        self.gpx = self._g2sc.G2Project(newgpx=str(self.gpx_path))
+        self.hist = self.gpx.add_powder_histogram(
+            datafile=str(self.diffraction_data.converted_path),
+            iparams=str(self.instprm_path),
+        )
+        self.gpx.set_Controls("cycles", int(max_cycles))
+
+        # По умолчанию для ДРОН-8Т (зеркало Гёбеля): Sample displacement выключен
+        self.set_sample_displacement(False)
+        self.set_zero_shift(False)
+        self.set_background(n_coeffs=6, refine=True, bkg_type="chebyschev-1")
+        # Физически осмысленная начальная оценка уровня фона (10-й процентиль Yobs вместо 1.0)
+        baseline = float(np.percentile(self.diffraction_data.intensity, 10))
+        if np.isfinite(baseline) and baseline > 0.0:
+            self.hist.Background[0][3] = baseline
+
+        self.gpx.save()
+        self._mode = "rietveld"
+        self._refine_scale = True
+        self._step_counter = 0
+        self._history = []
+        self._record_checkpoint(description="Инициализация проекта (исходные данные)")
+
+        return self.diffraction_data
+
+    def set_max_cycles(self, max_cycles: int) -> None:
+        """Задает максимальное число итераций Левенберга-Марквардта за один запуск."""
+        self._require_project()
+        if max_cycles < 1:
+            raise ValueError("Число циклов уточнения должно быть >= 1.")
+        self.gpx.set_Controls("cycles", int(max_cycles))
+
+    # ------------------------------------------------------------------
+    # Управление фазами (многофазность)
+    # ------------------------------------------------------------------
+    def _get_phase(self, phase_name: str) -> Any:
+        self._require_project()
+        for p in self.gpx.phases():
+            if p.name == phase_name:
+                return p
+        raise EngineError(f"Фаза {phase_name!r} не найдена в проекте. Доступны: {self.get_phase_names()}")
+
+    def _resolve_target_phases(self, phase_name: Optional[str]) -> list[Any]:
+        self._require_project()
+        phases = self.gpx.phases()
+        if not phases:
+            raise EngineError("В проекте еще нет ни одной кристаллической фазы. Добавьте .cif через add_phase().")
+        if phase_name is None:
+            return list(phases)
+        return [self._get_phase(phase_name)]
+
+    def get_phase_names(self, active_only: bool = False) -> list[str]:
+        """Возвращает список имен фаз в проекте."""
+        self._require_project()
+        names: list[str] = []
+        for p in self.gpx.phases():
+            if active_only:
+                hap = p.data.get("Histograms", {}).get(self.hist.name, {})
+                if not hap.get("Use", True):
+                    continue
+            names.append(p.name)
+        return names
+
+    def add_phase(self, cif_path: Path, name: Optional[str] = None) -> str:
+        """Загружает кристаллическую фазу из .cif и связывает ее с текущей гистограммой."""
+        self._require_project()
+        cif_file = Path(cif_path)
+        if not cif_file.exists():
+            raise FileNotFoundError(f"Файл структуры .cif не найден: {cif_file}")
+
+        existing = set(self.get_phase_names())
+        base_name = (name or cif_file.stem).strip() or "Phase"
+        phase_name = base_name
+        suffix = 2
+        while phase_name in existing:
+            phase_name = f"{base_name}_{suffix}"
+            suffix += 1
+
+        phase = self.gpx.add_phase(
+            phasefile=str(cif_file),
+            phasename=phase_name,
+            histograms=[self.hist],
+            fmthint="CIF",
+        )
+        # Синхронизируем режим LeBail для новой фазы и политику масштабирования
+        phase.set_refinements({"LeBail": (self._mode == "lebail")})
+        self._enforce_scale_policy()
+        self.gpx.save()
+        return str(phase.name)
+
+    def remove_phase(self, phase_name: str) -> None:
+        """Удаляет фазу из проекта и корректно переиндексирует оставшиеся фазы."""
+        self._require_project()
+        _ = self._get_phase(phase_name)  # проверяем существование
+
+        phases_dict = self.gpx.data.get("Phases", {})
+        if phase_name in phases_dict:
+            del phases_dict[phase_name]
+
+        for entry in getattr(self.gpx, "names", []):
+            if entry and entry[0] == "Phases" and phase_name in entry[1:]:
+                entry.remove(phase_name)
+
+        refl_lists = self.hist.data.get("Reflection Lists", {})
+        if phase_name in refl_lists:
+            del refl_lists[phase_name]
+
+        self.gpx.update_ids()
+        self._enforce_scale_policy()
+        self.gpx.save()
+
+    def set_phase_active(self, phase_name: str, active: bool) -> None:
+        """Включает или временно отключает участие фазы в расчете (HAP 'Use')."""
+        phase = self._get_phase(phase_name)
+        phase.set_HAP_refinements({"Use": bool(active)}, histograms=[self.hist])
+        self._enforce_scale_policy()
+        self.gpx.save()
+
+    # ------------------------------------------------------------------
+    # Критическая политика Scale vs HAP Phase Fraction (без вырождения!)
+    # ------------------------------------------------------------------
+    def _enforce_scale_policy(self) -> None:
+        """Автоматически настраивает флаги Histogram Scale и HAP Phase Fraction.
+
+        - В режиме Le Bail оба масштаба фиксируются (интенсивности извлекаются напрямую).
+        - При 1 активной фазе в Ритвельде: уточняется Histogram Scale, HAP Scale = False.
+        - При >= 2 активных фазах в Ритвельде: Histogram Scale = False (фиксирован!),
+          уточняются HAP Scale активных фаз -> корректный QPA (wt.% ± ESD) без вырождения матрицы.
+        """
+        if self.gpx is None or self.hist is None:
+            return
+
+        phases = self.gpx.phases()
+        active_phases = [
+            p
+            for p in phases
+            if p.data.get("Histograms", {}).get(self.hist.name, {}).get("Use", True)
+        ]
+
+        if self._mode == "lebail" or not active_phases:
+            self.hist.SampleParameters["Scale"][1] = False
+            for p in phases:
+                hap = p.data.get("Histograms", {}).get(self.hist.name)
+                if hap is not None:
+                    hap["Scale"][1] = False
+            return
+
+        if len(active_phases) == 1:
+            self.hist.SampleParameters["Scale"][1] = bool(self._refine_scale)
+            for p in phases:
+                hap = p.data.get("Histograms", {}).get(self.hist.name)
+                if hap is not None:
+                    hap["Scale"][1] = False
+        else:
+            # 2+ активных фаз: фиксируем Histogram Scale, варьируем HAP Scale каждой активной фазы
+            self.hist.SampleParameters["Scale"][1] = False
+            active_names = {p.name for p in active_phases}
+            for p in phases:
+                hap = p.data.get("Histograms", {}).get(self.hist.name)
+                if hap is not None:
+                    hap["Scale"][1] = bool(self._refine_scale) if p.name in active_names else False
+
+    def set_scale_refinement(self, refine: bool = True) -> None:
+        """Включает или выключает уточнение масштабных факторов с соблюдением политики многофазности."""
+        self._require_project()
+        self._refine_scale = bool(refine)
+        self._enforce_scale_policy()
+
+    def get_scale_flags(self) -> dict[str, Any]:
+        """Возвращает текущее состояние флагов Histogram Scale и HAP Scale по фазам."""
+        self._require_project()
+        hap_flags = {}
+        for p in self.gpx.phases():
+            hap = p.data.get("Histograms", {}).get(self.hist.name, {})
+            hap_flags[p.name] = bool(hap.get("Scale", [1.0, False])[1])
+        return {
+            "histogram_scale_refine": bool(self.hist.SampleParameters["Scale"][1]),
+            "hap_scale_refine": hap_flags,
+        }
+
+    # ------------------------------------------------------------------
+    # Режимы уточнения (Le Bail / Rietveld)
+    # ------------------------------------------------------------------
+    def set_mode(self, mode: str, phase_names: Optional[list[str]] = None) -> None:
+        """Переключает режим уточнения: 'lebail' или 'rietveld'."""
+        self._require_project()
+        normalized = mode.strip().lower().replace(" ", "").replace("-", "").replace("_", "")
+        if normalized not in ("lebail", "rietveld"):
+            raise ValueError(f"Неизвестный режим уточнения: {mode!r}. Используйте 'lebail' или 'rietveld'.")
+
+        self._mode = normalized
+        is_lebail = normalized == "lebail"
+        targets = (
+            [self._get_phase(n) for n in phase_names]
+            if phase_names is not None
+            else list(self.gpx.phases())
+        )
+        for p in targets:
+            p.set_refinements({"LeBail": is_lebail})
+
+        self._enforce_scale_policy()
+
+    @property
+    def mode(self) -> str:
+        return self._mode
+
+    # ------------------------------------------------------------------
+    # Управление параметрами гистограммы, фона, ячейки, профиля и атомов
+    # ------------------------------------------------------------------
+    def set_limits(self, two_theta_min: float, two_theta_max: float) -> None:
+        """Задает рабочий диапазон 2theta [min, max] в градусах."""
+        self._require_project()
+        lo = float(two_theta_min)
+        hi = float(two_theta_max)
+        if lo >= hi:
+            raise ValueError(f"Некорректные границы 2theta: min={lo} >= max={hi}.")
+        self.hist.Limits("lower", lo)
+        self.hist.Limits("upper", hi)
+
+    def set_background(
+        self,
+        n_coeffs: int = 6,
+        refine: bool = True,
+        bkg_type: str = "chebyschev-1",
+    ) -> None:
+        """Настраивает полиномиальный фон (по умолчанию Чебышева 1-го рода, 3..24 члена)."""
+        self._require_project()
+        n = int(n_coeffs)
+        if not (3 <= n <= 24):
+            raise ValueError(f"Число коэффициентов фона должно быть в диапазоне 3..24 (получено {n}).")
+        self.hist.set_refinements(
+            {
+                "Background": {
+                    "type": bkg_type,
+                    "no. coeffs": n,
+                    "refine": bool(refine),
+                }
+            }
+        )
+
+    def add_background_peak(
+        self,
+        pos: float,
+        intensity: float = 5000.0,
+        sigma: float = 5000.0,
+        gamma: float = 0.0,
+        refine_pos: bool = False,
+        refine_int: bool = True,
+        refine_sig: bool = False,
+        refine_gam: bool = False,
+    ) -> int:
+        """Добавляет фоновый пик (BackPeak) для описания широкого аморфного гало."""
+        self._require_project()
+        self.hist.add_back_peak(
+            pos=float(pos),
+            int=float(intensity),
+            sig=float(sigma),
+            gam=float(gamma),
+            refflags=[bool(refine_pos), bool(refine_int), bool(refine_sig), bool(refine_gam)],
+        )
+        return len(self.hist.Background[1].get("peaksList", [])) - 1
+
+    def set_background_peak_flags(
+        self,
+        peak_index: int,
+        refine_pos: bool = False,
+        refine_int: bool = True,
+        refine_sig: bool = False,
+        refine_gam: bool = False,
+    ) -> None:
+        """Включает/выключает уточнение позиции, интенсивности и ширины фонового пика."""
+        self._require_project()
+        self.hist.ref_back_peak(
+            int(peak_index),
+            [bool(refine_pos), bool(refine_int), bool(refine_sig), bool(refine_gam)],
+        )
+
+    def remove_background_peak(self, peak_index: int) -> None:
+        """Удаляет фоновый пик по индексу."""
+        self._require_project()
+        self.hist.del_back_peak(int(peak_index))
+
+    def get_background_peaks(self) -> list[BackgroundPeakInfo]:
+        """Возвращает список всех фоновых пиков гистограммы."""
+        self._require_project()
+        raw_list = self.hist.Background[1].get("peaksList", [])
+        peaks: list[BackgroundPeakInfo] = []
+        for idx, bpk in enumerate(raw_list):
+            # Формат GSAS-II: [pos, pos_ref, int, int_ref, sig, sig_ref, gam, gam_ref]
+            peaks.append(
+                BackgroundPeakInfo(
+                    index=idx,
+                    pos=float(bpk[0]),
+                    refine_pos=bool(bpk[1]),
+                    intensity=float(bpk[2]),
+                    refine_int=bool(bpk[3]),
+                    sigma=float(bpk[4]),
+                    refine_sig=bool(bpk[5]),
+                    gamma=float(bpk[6]),
+                    refine_gam=bool(bpk[7]),
+                )
+            )
+        return peaks
+
+    def set_cell_refinement(self, refine: bool, phase_name: Optional[str] = None) -> None:
+        """Включает/выключает уточнение параметров элементарной ячейки с учетом симметрии."""
+        for phase in self._resolve_target_phases(phase_name):
+            phase.set_refinements({"Cell": bool(refine)})
+
+    def set_zero_shift(self, refine: bool, value: Optional[float] = None) -> None:
+        """Управляет уточнением нулевого сдвига (Zero, по умолчанию для зеркала Гёбеля ДРОН-8Т)."""
+        self._require_project()
+        inst = self.hist.InstrumentParameters
+        if value is not None:
+            inst["Zero"][1] = float(value)
+        inst["Zero"][2] = bool(refine)
+
+    def _get_displacement_key(self) -> str:
+        """Возвращает активный ключ смещения образца в GSAS-II: 'Shift' (Bragg-Brentano) или 'DisplaceX'."""
+        self._require_project()
+        geom_type = str(self.hist.SampleParameters.get("Type", "Bragg-Brentano"))
+        return "Shift" if "Bragg" in geom_type else "DisplaceX"
+
+    def set_sample_displacement(
+        self,
+        refine: bool,
+        value: Optional[float] = None,
+        geometry: Optional[str] = None,
+    ) -> None:
+        """Управляет уточнением смещения образца (по умолчанию выключено для ДРОН-8Т).
+
+        В геометрии Bragg-Brentano GSAS-II использует параметр 'Shift' (мкм),
+        в геометрии Debye-Scherrer — 'DisplaceX' (мкм).
+        """
+        self._require_project()
+        sp = self.hist.SampleParameters
+        if geometry is not None:
+            if geometry not in ("Bragg-Brentano", "Debye-Scherrer"):
+                raise ValueError("geometry должна быть 'Bragg-Brentano' или 'Debye-Scherrer'.")
+            sp["Type"] = geometry
+
+        active_key = self._get_displacement_key()
+        other_key = "DisplaceX" if active_key == "Shift" else "Shift"
+
+        # Гарантируем, что неиспользуемый геометрией ключ всегда выключен
+        if other_key in sp:
+            sp[other_key][1] = False
+
+        if active_key not in sp:
+            sp[active_key] = [0.0, False]
+        if value is not None:
+            sp[active_key][0] = float(value)
+        sp[active_key][1] = bool(refine)
+
+    def set_profile_refinement(
+        self,
+        phase_name: Optional[str] = None,
+        refine_size: Optional[bool] = None,
+        refine_mustrain: Optional[bool] = None,
+        size_value: Optional[float] = None,
+        mustrain_value: Optional[float] = None,
+        refine_shl: Optional[bool] = None,
+        shl_value: Optional[float] = None,
+    ) -> None:
+        """Управляет профилем образца (Size, Mustrain в HAP) и опционально асимметрией SH/L.
+
+        Инструментальные U, V, W, X, Y из .irf остаются зафиксированными.
+        """
+        self._require_project()
+        if refine_size is not None or size_value is not None or refine_mustrain is not None or mustrain_value is not None:
+            for phase in self._resolve_target_phases(phase_name):
+                hap = phase.data["Histograms"][self.hist.name]
+                if refine_size is not None or size_value is not None:
+                    size_cfg: dict[str, Any] = {
+                        "type": "isotropic",
+                        "refine": bool(refine_size) if refine_size is not None else bool(hap["Size"][2][0]),
+                    }
+                    if size_value is not None:
+                        if size_value <= 0.0:
+                            raise ValueError("Начальный размер ОКР (Size) должен быть > 0 мкм.")
+                        size_cfg["value"] = float(size_value)
+                    phase.set_HAP_refinements({"Size": size_cfg}, histograms=[self.hist])
+
+                if refine_mustrain is not None or mustrain_value is not None:
+                    if mustrain_value is not None:
+                        if mustrain_value < 0.0:
+                            raise ValueError("Микродеформации (Mustrain) должны быть >= 0.")
+                        hap["Mustrain"][1][0] = float(mustrain_value)
+                    phase.set_HAP_refinements(
+                        {
+                            "Mustrain": {
+                                "type": "isotropic",
+                                "refine": bool(refine_mustrain)
+                                if refine_mustrain is not None
+                                else bool(hap["Mustrain"][2][0]),
+                            }
+                        },
+                        histograms=[self.hist],
+                    )
+
+        if shl_value is not None:
+            self.hist.InstrumentParameters["SH/L"][1] = float(shl_value)
+        if refine_shl is not None:
+            self.hist.InstrumentParameters["SH/L"][2] = bool(refine_shl)
+
+    def set_preferred_orientation(
+        self,
+        phase_name: Optional[str] = None,
+        refine: bool = True,
+        hkl: Optional[tuple[int, int, int]] = None,
+        value: Optional[float] = None,
+    ) -> None:
+        """Настраивает модель преимущественной ориентации March-Dollase ('MD') для фазы."""
+        for phase in self._resolve_target_phases(phase_name):
+            hap = phase.data["Histograms"][self.hist.name]
+            pref = hap["Pref.Ori."]
+            pref[0] = "MD"
+            if value is not None:
+                if value <= 0.0:
+                    raise ValueError("Коэффициент March-Dollase должен быть > 0.")
+                pref[1] = float(value)
+            if hkl is not None:
+                if len(hkl) != 3 or all(int(v) == 0 for v in hkl):
+                    raise ValueError(f"Некорректный вектор hkl для March-Dollase: {hkl}")
+                pref[3] = [int(hkl[0]), int(hkl[1]), int(hkl[2])]
+            pref[2] = bool(refine)
+
+    def get_atoms(self, phase_name: Optional[str] = None) -> list[AtomInfo]:
+        """Возвращает таблицу атомов фазы (label, element, x, y, z, frac, Uiso, Biso, флаги)."""
+        phases = self._resolve_target_phases(phase_name)
+        phase = phases[0]
+        return self._extract_phase_atoms(phase, {}, {})
+
+    def set_atom_refinement(
+        self,
+        phase_name: str,
+        atom_label: str,
+        refine_xyz: bool = False,
+        refine_u: bool = False,
+        refine_frac: bool = False,
+    ) -> None:
+        """Устанавливает флаги уточнения ('X', 'U', 'F') для конкретного атома фазы."""
+        phase = self._get_phase(phase_name)
+        atom = phase.atom(atom_label)
+        if atom is None:
+            raise EngineError(f"Атом {atom_label!r} не найден в фазе {phase_name!r}.")
+
+        flags = ""
+        if refine_xyz:
+            flags += "X"
+        if refine_u:
+            flags += "U"
+        if refine_frac:
+            flags += "F"
+        atom.refinement_flags = flags if flags else " "
+
+    # ------------------------------------------------------------------
+    # История и откат (Undo / Checkpoints)
+    # ------------------------------------------------------------------
+    def _record_checkpoint(
+        self,
+        description: str,
+        rwp: Optional[float] = None,
+        gof: Optional[float] = None,
+        varied_params: Optional[list[str]] = None,
+    ) -> CheckpointRecord:
+        """Сохраняет снимок текущего .gpx в history/step_XXX.gpx и добавляет запись в историю."""
+        step_id = self._step_counter
+        backup_path = self.history_dir / f"step_{step_id:03d}.gpx"
+        self.gpx.save()
+        shutil.copy2(self.gpx_path, backup_path)
+
+        record = CheckpointRecord(
+            step_id=step_id,
+            description=description,
+            gpx_backup_path=backup_path,
+            timestamp=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            rwp=rwp,
+            gof=gof,
+            varied_params=list(varied_params or []),
+        )
+        self._history.append(record)
+        self._step_counter += 1
+        return record
+
+    def get_history(self) -> list[CheckpointRecord]:
+        """Возвращает журнал шагов уточнения."""
+        return list(self._history)
+
+    def rollback(self, step_id: int) -> RefinementResult:
+        """Восстанавливает проект .gpx из бэкапа step_id и полностью перезагружает состояние."""
+        self._require_project()
+        target = next((rec for rec in self._history if rec.step_id == step_id), None)
+        if target is None:
+            available = [rec.step_id for rec in self._history]
+            raise EngineError(f"Шаг step_id={step_id} не найден в истории. Доступны: {available}")
+        if not target.gpx_backup_path.exists():
+            raise EngineError(f"Файл бэкапа отсутствует: {target.gpx_backup_path}")
+
+        shutil.copy2(target.gpx_backup_path, self.gpx_path)
+        self.gpx = self._g2sc.G2Project(gpxfile=str(self.gpx_path))
+        self.hist = self.gpx.histogram(0)
+
+        # Синхронизируем внутренний режим с восстановленным проектом
+        any_lebail = any(
+            p.data.get("Histograms", {}).get(self.hist.name, {}).get("LeBail", False)
+            for p in self.gpx.phases()
+        )
+        self._mode = "lebail" if any_lebail else "rietveld"
+
+        # Обрезаем историю после точки отката (удаляем будущие бэкапы)
+        kept: list[CheckpointRecord] = []
+        for rec in self._history:
+            if rec.step_id <= step_id:
+                kept.append(rec)
+            else:
+                if rec.gpx_backup_path.exists():
+                    rec.gpx_backup_path.unlink(missing_ok=True)
+        self._history = kept
+        self._step_counter = step_id + 1
+
+        return self.get_results(
+            step_id=target.step_id,
+            description=f"Откат к шагу {target.step_id}: {target.description}",
+        )
+
+    # ------------------------------------------------------------------
+    # Запуск уточнения (GSAS-II)
+    # ------------------------------------------------------------------
+    def _needs_lebail_init(self) -> bool:
+        """Проверяет, есть ли активные фазы в режиме Le Bail без инициализированного RefList."""
+        refl_lists = self.hist.data.get("Reflection Lists", {})
+        for p in self.gpx.phases():
+            hap = p.data.get("Histograms", {}).get(self.hist.name, {})
+            if hap.get("Use", True) and hap.get("LeBail", False):
+                rl = refl_lists.get(p.name, {}).get("RefList")
+                if rl is None or len(rl) == 0:
+                    return True
+        return False
+
+    def extract_lebail_intensities(self, cycles: int = 10, reset_reflist: bool = False) -> str:
+        """Выполняет циклы извлечения интенсивностей Le Bail (GSASIIstrMain.DoLeBail)."""
+        self._require_project()
+        if reset_reflist:
+            self.gpx.data["Controls"]["data"]["newLeBail"] = True
+        self.gpx.index_ids()
+
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+            ok, info = self._g2strmain.DoLeBail(str(self.gpx_path), cycles=int(cycles))
+        log_text = buf.getvalue()
+        if not ok:
+            raise RefinementError(f"Ошибка извлечения интенсивностей Le Bail: {info}", gsas_log=log_text)
+        self.gpx.reload()
+        return log_text
+
+    def run_refinement(
+        self,
+        description: str = "Уточнение",
+        max_cycles: Optional[int] = None,
+        correlation_threshold: float = 0.85,
+        lebail_init_cycles: int = 15,
+    ) -> RefinementResult:
+        """Запускает реальный цикл уточнения GSAS-II с защитой бэкапом и проверкой ошибок."""
+        self._require_project()
+        if not self.get_phase_names(active_only=True):
+            raise EngineError("Нет ни одной активной фазы для уточнения.")
+
+        if max_cycles is not None:
+            self.set_max_cycles(max_cycles)
+
+        # Строго соблюдаем политику Scale vs Phase Fraction перед каждым запуском
+        self._enforce_scale_policy()
+
+        # Сохраняем защитный бэкап текущего .gpx непосредственно перед do_refinements()
+        pre_backup = self.history_dir / f"pre_step_{self._step_counter:03d}.gpx"
+        self.gpx.save()
+        shutil.copy2(self.gpx_path, pre_backup)
+
+        combined_log_parts: list[str] = []
+        try:
+            # Если включен Le Bail, но RefList еще пуст — инициализируем и извлекаем Fobs
+            lebail_initialized = False
+            if self._mode == "lebail" and self._needs_lebail_init():
+                combined_log_parts.append(
+                    self.extract_lebail_intensities(cycles=lebail_init_cycles, reset_reflist=True)
+                )
+                lebail_initialized = True
+
+            # Выполняем основной прогон GSASIIscriptable
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+                self.gpx.do_refinements([{}])
+            run_log = buf.getvalue()
+            combined_log_parts.append(run_log)
+
+            self._check_gsas_log_for_failure(run_log)
+
+            # После первичной инициализации Le Bail делаем еще один проход извлечения Fobs + уточнения,
+            # чтобы фон, ячейка и извлеченные интенсивности пришли в взаимное согласие
+            if lebail_initialized:
+                combined_log_parts.append(
+                    self.extract_lebail_intensities(cycles=lebail_init_cycles, reset_reflist=False)
+                )
+                buf2 = io.StringIO()
+                with contextlib.redirect_stdout(buf2), contextlib.redirect_stderr(buf2):
+                    self.gpx.do_refinements([{}])
+                run_log2 = buf2.getvalue()
+                combined_log_parts.append(run_log2)
+                self._check_gsas_log_for_failure(run_log2)
+
+        except Exception as exc:
+            # В случае падения GSAS-II восстанавливаем неповрежденный .gpx из pre-step бэкапа
+            if pre_backup.exists():
+                shutil.copy2(pre_backup, self.gpx_path)
+                self.gpx = self._g2sc.G2Project(gpxfile=str(self.gpx_path))
+                self.hist = self.gpx.histogram(0)
+            if isinstance(exc, RefinementError):
+                raise
+            raise RefinementError(
+                f"Сбой уточнения GSAS-II на шаге '{description}': {exc}",
+                gsas_log="\n".join(combined_log_parts),
+            ) from exc
+
+        full_log = "\n".join(part for part in combined_log_parts if part)
+        result = self.get_results(
+            step_id=self._step_counter,
+            description=description,
+            correlation_threshold=correlation_threshold,
+            gsas_log=full_log,
+        )
+
+        # Записываем шаг в историю (сохраняет step_XXX.gpx)
+        self._record_checkpoint(
+            description=description,
+            rwp=result.metrics.rwp,
+            gof=result.metrics.gof,
+            varied_params=list(result.all_refined_params.keys()),
+        )
+        return result
+
+    @staticmethod
+    def _check_gsas_log_for_failure(log_text: str) -> None:
+        """Проверяет лог GSAS-II на критические ошибки уточнения (SVD, расходимость, NaN)."""
+        failure_markers = (
+            "**** ERROR: Refinement failed ****",
+            "***** Refinement error *****",
+            "SVD inversion failure",
+            "Constraint error",
+            "unable to evaluate initial objective function",
+        )
+        for marker in failure_markers:
+            if marker in log_text:
+                raise RefinementError(
+                    f"GSAS-II сообщил об ошибке уточнения ({marker}). "
+                    "Проверьте начальные значения параметров и отключите конфликтующие флаги.",
+                    gsas_log=log_text,
+                )
+
+    # ------------------------------------------------------------------
+    # Извлечение результатов, штрихов Брэгга, ESD и корреляций
+    # ------------------------------------------------------------------
+    def _extract_covariance_dicts(
+        self,
+    ) -> tuple[dict[str, float], dict[str, float], list[str], Optional[np.ndarray], dict[str, Any]]:
+        cov_block = self.gpx.data.get("Covariance", {}).get("data", {})
+        vary_list = list(cov_block.get("varyList", []) or [])
+        raw_vars = cov_block.get("variables", [])
+        raw_sigs = cov_block.get("sig", [])
+
+        var_vals: dict[str, float] = {}
+        var_sigs: dict[str, float] = {}
+        if vary_list and hasattr(raw_vars, "__len__") and len(raw_vars) == len(vary_list):
+            for name, val in zip(vary_list, raw_vars):
+                var_vals[name] = float(val)
+        if vary_list and hasattr(raw_sigs, "__len__") and len(raw_sigs) == len(vary_list):
+            for name, sig in zip(vary_list, raw_sigs):
+                var_sigs[name] = float(sig)
+
+        dep_sig = cov_block.get("depSigDict", {}) or {}
+        for name, pair in dep_sig.items():
+            if isinstance(pair, (list, tuple)) and len(pair) == 2:
+                var_vals.setdefault(name, float(pair[0]))
+                var_sigs.setdefault(name, float(pair[1]))
+
+        cov_matrix = cov_block.get("covMatrix")
+        if cov_matrix is not None:
+            cov_matrix = np.asarray(cov_matrix, dtype=np.float64)
+
+        rvals = dict(cov_block.get("Rvals", {}) or {})
+        return var_vals, var_sigs, vary_list, cov_matrix, rvals
+
+    @staticmethod
+    def _extract_high_correlations(
+        vary_list: list[str],
+        cov_matrix: Optional[np.ndarray],
+        threshold: float = 0.85,
+    ) -> list[CorrelationPair]:
+        """Извлекает из ковариационной матрицы пары параметров с |r| > threshold."""
+        if cov_matrix is None or cov_matrix.ndim != 2 or len(vary_list) < 2:
+            return []
+        n = min(len(vary_list), cov_matrix.shape[0], cov_matrix.shape[1])
+        sub = cov_matrix[:n, :n]
+        diag = np.diag(sub)
+        pairs: list[CorrelationPair] = []
+        for i in range(n):
+            if diag[i] <= 0.0 or not np.isfinite(diag[i]):
+                continue
+            si = math.sqrt(float(diag[i]))
+            for j in range(i + 1, n):
+                if diag[j] <= 0.0 or not np.isfinite(diag[j]):
+                    continue
+                sj = math.sqrt(float(diag[j]))
+                r = float(sub[i, j]) / (si * sj)
+                if np.isfinite(r) and abs(r) > threshold:
+                    pairs.append(CorrelationPair(var1=vary_list[i], var2=vary_list[j], correlation=r))
+        pairs.sort(key=lambda item: abs(item.correlation), reverse=True)
+        return pairs
+
+    def _extract_phase_atoms(
+        self,
+        phase: Any,
+        var_sigs: dict[str, float],
+        cell_dict: Optional[dict[str, float]] = None,
+    ) -> list[AtomInfo]:
+        cell = cell_dict or phase.get_cell()
+        p_id = phase.id
+        atoms_out: list[AtomInfo] = []
+        for atom_idx, atom in enumerate(phase.atoms()):
+            x, y, z = [float(c) for c in atom.coordinates]
+            frac = float(atom.occupancy)
+            adp_flag = str(atom.adp_flag)
+            if adp_flag == "I":
+                u_iso = float(atom.ADP)
+                u_aniso = None
+            else:
+                u_aniso = [float(v) for v in atom.ADP]
+                u_iso = _compute_ueq(u_aniso, cell)
+
+            pfx = f"{p_id}::"
+            atoms_out.append(
+                AtomInfo(
+                    label=str(atom.label),
+                    element=str(atom.type),
+                    x=x,
+                    y=y,
+                    z=z,
+                    frac=frac,
+                    adp_type=adp_flag,
+                    u_iso=u_iso,
+                    b_iso=EIGHT_PI_SQ * u_iso,
+                    u_aniso=u_aniso,
+                    mult=int(atom.mult),
+                    refine_flags=str(atom.refinement_flags).strip(),
+                    x_esd=var_sigs.get(f"{pfx}A{atom_idx}:x"),
+                    y_esd=var_sigs.get(f"{pfx}A{atom_idx}:y"),
+                    z_esd=var_sigs.get(f"{pfx}A{atom_idx}:z"),
+                    frac_esd=var_sigs.get(f"{pfx}A{atom_idx}:frac"),
+                    u_iso_esd=var_sigs.get(f"{pfx}A{atom_idx}:Uiso"),
+                )
+            )
+        return atoms_out
+
+    def _extract_phase_reflections(
+        self,
+        phase_name: str,
+        limits: tuple[float, float],
+    ) -> list[BraggReflection]:
+        refl_dict = self.hist.reflections()
+        entry = refl_dict.get(phase_name)
+        if not entry:
+            return []
+        ref_list = entry.get("RefList")
+        if ref_list is None or len(ref_list) == 0:
+            return []
+
+        lo, hi = limits
+        reflections: list[BraggReflection] = []
+        for row in ref_list:
+            tth = float(row[5])
+            if not np.isfinite(tth) or tth < lo or tth > hi:
+                continue
+            reflections.append(
+                BraggReflection(
+                    h=int(round(float(row[0]))),
+                    k=int(round(float(row[1]))),
+                    l=int(round(float(row[2]))),
+                    mult=int(round(float(row[3]))),
+                    d_spacing=float(row[4]),
+                    two_theta=tth,
+                )
+            )
+        reflections.sort(key=lambda r: r.two_theta)
+        return reflections
+
+    def _compute_weight_fractions_pct(self, active_phases: list[Any]) -> dict[str, tuple[float, float]]:
+        """Возвращает словарь {phase_name: (wt_pct, wt_esd_pct)}."""
+        if not active_phases:
+            return {}
+        if len(active_phases) == 1:
+            return {active_phases[0].name: (100.0, 0.0)}
+
+        # Пытаемся получить точные массовые доли с ESD через официальный метод GSAS-II
+        try:
+            mass_fracs = self.hist.ComputeMassFracs()
+            if mass_fracs:
+                return {
+                    pname: (float(val) * 100.0, float(su) * 100.0)
+                    for pname, (val, su) in mass_fracs.items()
+                }
+        except Exception:
+            pass
+
+        # Фолбэк (если ковариационная матрица еще не рассчитана): по формуле S_p * M_p
+        weights: dict[str, float] = {}
+        for p in active_phases:
+            hap = p.data.get("Histograms", {}).get(self.hist.name, {})
+            scale = float(hap.get("Scale", [1.0, False])[0])
+            mass = float(p.data.get("General", {}).get("Mass", 1.0))
+            weights[p.name] = max(scale * mass, 0.0)
+        total = sum(weights.values())
+        if total <= 0.0:
+            return {p.name: (100.0 / len(active_phases), 0.0) for p in active_phases}
+        return {name: (100.0 * w / total, 0.0) for name, w in weights.items()}
+
+    def get_results(
+        self,
+        step_id: Optional[int] = None,
+        description: str = "",
+        correlation_threshold: float = 0.85,
+        gsas_log: str = "",
+    ) -> RefinementResult:
+        """Извлекает полный набор данных, метрик, ESD, штрихов Брэгга и корреляций из .gpx."""
+        self._require_project()
+
+        lo = float(self.hist.Limits("lower"))
+        hi = float(self.hist.Limits("upper"))
+        limits = (lo, hi)
+
+        x_all = np.asarray(np.ma.getdata(self.hist.getdata("X")), dtype=np.float64)
+        y_obs_all = np.asarray(np.ma.getdata(self.hist.getdata("Yobs")), dtype=np.float64)
+        y_calc_all = np.asarray(np.ma.getdata(self.hist.getdata("Ycalc")), dtype=np.float64)
+        y_bkg_all = np.asarray(np.ma.getdata(self.hist.getdata("Background")), dtype=np.float64)
+
+        mask = (x_all >= lo) & (x_all <= hi)
+        two_theta = x_all[mask]
+        y_obs = y_obs_all[mask]
+        y_calc = y_calc_all[mask]
+        y_bkg = y_bkg_all[mask]
+        y_diff = y_obs - y_calc
+
+        var_vals, var_sigs, vary_list, cov_matrix, rvals = self._extract_covariance_dicts()
+        residuals = self.hist.residuals or {}
+
+        rwp = rvals.get("Rwp", residuals.get("wR"))
+        rp = residuals.get("R")
+        rexp = residuals.get("wRmin")
+        gof = rvals.get("GOF")
+        chi2 = (float(gof) ** 2) if gof is not None else None
+        chisq_total = rvals.get("chisq")
+
+        metrics = FitMetrics(
+            rwp=float(rwp) if rwp is not None else None,
+            rp=float(rp) if rp is not None else None,
+            rexp=float(rexp) if rexp is not None else None,
+            gof=float(gof) if gof is not None else None,
+            chi2=chi2,
+            chisq_total=float(chisq_total) if chisq_total is not None else None,
+            n_obs=int(rvals.get("Nobs", two_theta.size)),
+            n_vars=int(rvals.get("Nvars", len(vary_list))),
+            converged=bool(rvals.get("converged", False)),
+            max_shift_esd=float(rvals["Max shft/sig"]) if "Max shft/sig" in rvals else None,
+        )
+
+        h_id = self.hist.id
+        hfx = f":{h_id}:"
+        inst = self.hist.InstrumentParameters
+        sp = self.hist.SampleParameters
+
+        zero_var = f"{hfx}Zero"
+        zero_param = ParamValue(
+            value=float(inst["Zero"][1]),
+            esd=var_sigs.get(zero_var),
+            refined=bool(inst["Zero"][2]),
+            var_name=zero_var,
+        )
+
+        disp_key = self._get_displacement_key()
+        disp_var = f"{hfx}{disp_key}"
+        disp_entry = sp.get(disp_key, [0.0, False])
+        disp_param = ParamValue(
+            value=float(disp_entry[0]),
+            esd=var_sigs.get(disp_var),
+            refined=bool(disp_entry[1]),
+            var_name=disp_var,
+        )
+
+        shl_var = f"{hfx}SH/L"
+        shl_param = ParamValue(
+            value=float(inst["SH/L"][1]),
+            esd=var_sigs.get(shl_var),
+            refined=bool(inst["SH/L"][2]),
+            var_name=shl_var,
+        )
+
+        scale_var = f"{hfx}Scale"
+        hist_scale_param = ParamValue(
+            value=float(sp["Scale"][0]),
+            esd=var_sigs.get(scale_var),
+            refined=bool(sp["Scale"][1]),
+            var_name=scale_var,
+        )
+
+        all_phases = list(self.gpx.phases())
+        active_phases = [
+            p
+            for p in all_phases
+            if p.data.get("Histograms", {}).get(self.hist.name, {}).get("Use", True)
+        ]
+        wt_map = self._compute_weight_fractions_pct(active_phases)
+
+        phases_out: dict[str, PhaseResults] = {}
+        for p in all_phases:
+            hap = p.data.get("Histograms", {}).get(self.hist.name, {})
+            p_id = int(p.id)
+            phfx = f"{p_id}:{h_id}:"
+            active = bool(hap.get("Use", True))
+            lebail = bool(hap.get("LeBail", False))
+
+            cell_vals, cell_esds = p.get_cell_and_esd()
+            cell_refined = bool(p.data["General"]["Cell"][0])
+            sg_data = p.data["General"].get("SGData", {})
+            sp_grp = str(sg_data.get("SpGrp", ""))
+            laue = str(sg_data.get("SGLaue", ""))
+
+            cell_params = CellParameters(
+                a=ParamValue(float(cell_vals["length_a"]), float(cell_esds["length_a"]) if cell_refined else None, cell_refined),
+                b=ParamValue(float(cell_vals["length_b"]), float(cell_esds["length_b"]) if cell_refined else None, cell_refined),
+                c=ParamValue(float(cell_vals["length_c"]), float(cell_esds["length_c"]) if cell_refined else None, cell_refined),
+                alpha=ParamValue(float(cell_vals["angle_alpha"]), float(cell_esds["angle_alpha"]) if cell_refined else None, cell_refined),
+                beta=ParamValue(float(cell_vals["angle_beta"]), float(cell_esds["angle_beta"]) if cell_refined else None, cell_refined),
+                gamma=ParamValue(float(cell_vals["angle_gamma"]), float(cell_esds["angle_gamma"]) if cell_refined else None, cell_refined),
+                volume=ParamValue(float(cell_vals["volume"]), float(cell_esds["volume"]) if cell_refined else None, cell_refined),
+                space_group=sp_grp,
+                crystal_system=laue,
+            )
+
+            hap_scale_var = f"{phfx}Scale"
+            hap_scale_entry = hap.get("Scale", [1.0, False])
+            hap_scale = ParamValue(
+                value=float(hap_scale_entry[0]),
+                esd=var_sigs.get(hap_scale_var),
+                refined=bool(hap_scale_entry[1]),
+                var_name=hap_scale_var,
+            )
+
+            size_var = f"{phfx}Size;i"
+            size_entry = hap.get("Size", ["isotropic", [1.0, 1.0, 1.0], [False, False, False]])
+            size_param = ParamValue(
+                value=float(size_entry[1][0]),
+                esd=var_sigs.get(size_var),
+                refined=bool(size_entry[2][0]),
+                var_name=size_var,
+            )
+
+            mustrain_var = f"{phfx}Mustrain;i"
+            mustrain_entry = hap.get("Mustrain", ["isotropic", [1000.0, 1000.0, 1.0], [False, False, False]])
+            mustrain_param = ParamValue(
+                value=float(mustrain_entry[1][0]),
+                esd=var_sigs.get(mustrain_var),
+                refined=bool(mustrain_entry[2][0]),
+                var_name=mustrain_var,
+            )
+
+            md_var = f"{phfx}MD"
+            pref_entry = hap.get("Pref.Ori.", ["MD", 1.0, False, [0, 0, 1]])
+            md_hkl_raw = pref_entry[3] if len(pref_entry) > 3 else [0, 0, 1]
+            md_param = ParamValue(
+                value=float(pref_entry[1]),
+                esd=var_sigs.get(md_var),
+                refined=bool(pref_entry[2]),
+                var_name=md_var,
+            )
+
+            wt_val, wt_esd = wt_map.get(p.name, (None, None))
+            atoms = self._extract_phase_atoms(p, var_sigs, cell_vals)
+            reflections = self._extract_phase_reflections(p.name, limits) if active else []
+
+            phases_out[p.name] = PhaseResults(
+                name=p.name,
+                phase_id=p_id,
+                space_group=sp_grp,
+                active=active,
+                lebail=lebail,
+                cell=cell_params,
+                weight_fraction_pct=wt_val,
+                weight_fraction_esd_pct=wt_esd,
+                hap_scale=hap_scale,
+                size=size_param,
+                mustrain=mustrain_param,
+                march_dollase=md_param,
+                march_dollase_hkl=(int(md_hkl_raw[0]), int(md_hkl_raw[1]), int(md_hkl_raw[2])),
+                atoms=atoms,
+                reflections=reflections,
+            )
+
+        high_corrs = self._extract_high_correlations(vary_list, cov_matrix, threshold=correlation_threshold)
+        all_refined = {
+            name: ParamValue(value=var_vals[name], esd=var_sigs.get(name), refined=True, var_name=name)
+            for name in vary_list
+            if name in var_vals
+        }
+
+        return RefinementResult(
+            step_id=self._step_counter if step_id is None else int(step_id),
+            description=description,
+            mode=self._mode,
+            metrics=metrics,
+            two_theta=two_theta,
+            y_obs=y_obs,
+            y_calc=y_calc,
+            y_bkg=y_bkg,
+            y_diff=y_diff,
+            limits=limits,
+            zero=zero_param,
+            sample_displacement=disp_param,
+            sample_displacement_key=disp_key,
+            sh_l=shl_param,
+            histogram_scale=hist_scale_param,
+            phases=phases_out,
+            high_correlations=high_corrs,
+            all_refined_params=all_refined,
+            gsas_log=gsas_log,
+        )
+
+    def export_gpx_path(self) -> Path:
+        """Сохраняет и возвращает путь к текущему реальному проекту .gpx."""
+        self._require_project()
+        self.gpx.save()
+        return self.gpx_path
+
+
+# Удобный псевдоним
+RietveldEngine = RietveldSession

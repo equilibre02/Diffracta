@@ -473,11 +473,13 @@ def save_as_xye(
 
     body_lines: list[str] = []
     if data.esd is not None:
-        for tth, inten, sig in zip(data.two_theta, data.intensity, data.esd):
-            body_lines.append(f"{tth:.6f} {inten:.6f} {sig:.6f}")
+        sigma_arr = np.where(data.esd > 0.0, data.esd, np.sqrt(np.maximum(data.intensity, 1.0)))
     else:
-        for tth, inten in zip(data.two_theta, data.intensity):
-            body_lines.append(f"{tth:.6f} {inten:.6f}")
+        # Пуассоновская статистика счета: sigma = sqrt(max(I, 1.0)) для корректных GOF и ESD в GSAS-II
+        sigma_arr = np.sqrt(np.maximum(data.intensity, 1.0))
+
+    for tth, inten, sig in zip(data.two_theta, data.intensity, sigma_arr):
+        body_lines.append(f"{tth:.6f} {inten:.6f} {sig:.6f}")
 
     content = "\n".join(header_lines + body_lines) + "\n"
     output_path.write_text(content, encoding="ascii")
