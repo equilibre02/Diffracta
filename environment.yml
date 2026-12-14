@@ -1,0 +1,14 @@
+name: rietveld_app
+channels:
+  - briantoby
+  - conda-forge
+dependencies:
+  - python=3.11
+  - gsas2pkg=5.1.0
+  - pycifrw>=5.0.1
+  - numpy=1.26.*
+  - scipy>=1.14
+  - pandas>=3.0
+  - matplotlib>=3.10
+  - plotly>=7.0
+  - streamlit>=1.68

@@ -12,6 +12,8 @@ __pycache__/
 # Виртуальные окружения и IDE
 .venv/
 venv/
+env/
+*.tar.gz
 .vscode/
 .idea/
 

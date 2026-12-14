@@ -770,7 +770,7 @@ def _render_sidebar(sess: RietveldSession) -> None:
                             sess.set_group_uiso_refinement(pname, refine_u=True)
                             _bump_state_version()
                             st.rerun()
-                        if b2.button("U_iso (тяжёлые)", key=f"sb_u_heavy_{pname}_v{v}", width="stretch"):
+                        if b2.button("U_iso (тяж.)", key=f"sb_u_heavy_{pname}_v{v}", width="stretch"):
                             sess.set_group_uiso_refinement(pname, refine_u=True, heavy_only=True)
                             _bump_state_version()
                             st.rerun()
