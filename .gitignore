@@ -1,0 +1,20 @@
+# Рабочая директория с расчетами, бэкапами и проектами .gpx
+workspace/
+
+# Python cache и тесты
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Виртуальные окружения и IDE
+.venv/
+venv/
+.vscode/
+.idea/
+
+# Временные файлы ОС
+Thumbs.db
+.DS_Store
