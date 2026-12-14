@@ -12,3 +12,4 @@ dependencies:
   - matplotlib>=3.10
   - plotly>=7.0
   - streamlit>=1.68
+  - pytest>=8.0

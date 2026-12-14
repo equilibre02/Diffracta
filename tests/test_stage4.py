@@ -44,7 +44,7 @@ from core.exporter import (
 from core.gsas_engine import RietveldSession
 
 
-def test_format_val_esd_iucr() -> None:
+def _check_format_val_esd_iucr() -> None:
     print("\n[1] Юнит-тесты format_val_esd() по правилу IUCr (Rule of 19):")
     cases = [
         (16.99934, 0.00145, "16.9993(15)"),
@@ -71,7 +71,7 @@ def test_format_val_esd_iucr() -> None:
     print("  OK | Фиксированные параметры и краевые случаи без научной нотации проверены.")
 
 
-def test_real_zif8_export() -> None:
+def _check_real_zif8_export() -> None:
     print("\n[2] Реальный фит ZIF-8 3.1.txt и публикационный экспорт в workspace/stage4_test/:")
     out_dir = DEFAULT_WORKSPACE_DIR / "stage4_test"
     if out_dir.exists():
@@ -195,8 +195,8 @@ def test_stage4() -> None:
     print("RIETVELDPILOT — ВЕРИФИКАЦИЯ ЭТАПА 4 (core/exporter.py)")
     print("=" * 84)
 
-    test_format_val_esd_iucr()
-    test_real_zif8_export()
+    _check_format_val_esd_iucr()
+    _check_real_zif8_export()
 
     print("\n" + "=" * 84)
     print("ВСЕ ПРОВЕРКИ ЭТАПА 4 ПРОЙДЕНЫ УСПЕШНО (0 ОШИБОК)")

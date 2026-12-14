@@ -82,6 +82,26 @@ def humanize_gsas_param(
         ph = _phase_label(m.group(1), phase_names)
         return f"Параметр ячейки A{m.group(2)} ({ph})"
 
+    if m := re.match(r"^(\d+)::(dAx|dAy|dAz|Afrac|AUiso|AU\d\d):(\d+)$", name):
+        ph = _phase_label(m.group(1), phase_names)
+        prop = m.group(2)
+        atom_idx = m.group(3)
+        prop_map = {
+            "dAx": "Смещение координаты x",
+            "dAy": "Смещение координаты y",
+            "dAz": "Смещение координаты z",
+            "Afrac": "Заселенность (frac)",
+            "AUiso": "Тепловой фактор U_iso",
+            "AU11": "Анизотропный U11",
+            "AU22": "Анизотропный U22",
+            "AU33": "Анизотропный U33",
+            "AU12": "Анизотропный U12",
+            "AU13": "Анизотропный U13",
+            "AU23": "Анизотропный U23",
+        }
+        prop_ru = prop_map.get(prop, prop)
+        return f"{prop_ru} атома #{atom_idx} ({ph})"
+
     if m := re.match(r"^(\d+)::A(\d+):(.+)$", name):
         ph = _phase_label(m.group(1), phase_names)
         atom_idx = m.group(2)
@@ -252,6 +272,7 @@ class RietveldCritic:
         md_max: float = 3.0,
         corr_warn: float = 0.85,
         corr_err: float = 0.92,
+        max_shift_esd_threshold: float = 0.1,
         structural_rwp_threshold: float = 15.0,
         structural_gof_threshold: float = 3.0,
     ) -> None:
@@ -267,6 +288,7 @@ class RietveldCritic:
         self.md_max = float(md_max)
         self.corr_warn = float(corr_warn)
         self.corr_err = float(corr_err)
+        self.max_shift_esd_threshold = float(max_shift_esd_threshold)
         self.structural_rwp_threshold = float(structural_rwp_threshold)
         self.structural_gof_threshold = float(structural_gof_threshold)
 
@@ -591,6 +613,27 @@ class RietveldCritic:
                         recommendation=rec,
                     )
                 )
+
+        # 5.1 Проверка сходимости МНК (Max shift/ESD и флаг converged)
+        ms = current.metrics.max_shift_esd
+        if ms is not None and (abs(ms) > self.max_shift_esd_threshold or not current.metrics.converged):
+            issues.append(
+                DiagnosticIssue(
+                    severity=DiagnosticSeverity.WARNING,
+                    code="NOT_CONVERGED",
+                    title=f"МНК еще не достиг строгой сходимости (Max Δ/σ = {abs(ms):.2f})",
+                    explanation=(
+                        f"Максимальный относительный сдвиг параметров на последней итерации составил "
+                        f"Max Δp/σ = {abs(ms):.3f} (при пороге строгой сходимости ≤ {self.max_shift_esd_threshold:.2f}, "
+                        f"флаг converged={current.metrics.converged}). Итоговые значения параметров и их "
+                        "погрешности ESD еще могут измениться при дополнительных циклах уточнения."
+                    ),
+                    recommendation=(
+                        "Повторите шаг с теми же параметрами или увеличьте число циклов (например, до 10–20). "
+                        "Если параметры осциллируют или R_wp скачет, включите демпфирование (Damping = 0.3–0.5)."
+                    ),
+                )
+            )
 
         # 6. Универсальная структурная подсказка: высокий R_wp / GOF при корректных положениях и профиле
         rwp = current.metrics.rwp

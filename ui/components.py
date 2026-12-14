@@ -15,9 +15,9 @@ from core.diagnostics import (
     humanize_gsas_param,
 )
 from core.dron_parser import DiffractionData
-from core.exporter import build_summary_rows, format_val_esd
+from core.exporter import build_atoms_rows, build_summary_rows, format_val_esd
 from core.glossary import GLOSSARY, GlossaryEntry, get_glossary_entry
-from core.gsas_engine import RefinementResult, RietveldSession
+from core.gsas_engine import EIGHT_PI_SQ, RefinementResult, RietveldSession
 from ui.styles import get_status_meta, severity_badge_html
 
 
@@ -154,17 +154,30 @@ def render_kpi_row(
             f"Шаг #{current.step_id} · {current.mode.upper()}",
         )
 
-    # 2. Карточка GOF / chi2
+    # 2. Карточка GOF / chi2 + сходимость Max shift/ESD
     with c2:
         gof_str = f"{m.gof:.2f}" if m.gof is not None else "—"
         chi2_str = f"χ² = {m.chi2:.2f}" if m.chi2 is not None else "χ² = —"
         rexp_str = f"R_exp = {m.rexp:.2f}%" if m.rexp is not None else "R_exp = —"
+        if m.max_shift_esd is not None:
+            is_conv = bool(m.converged and abs(m.max_shift_esd) <= 0.1)
+            c2_badge = severity_badge_html(
+                "OK" if is_conv else "WARNING",
+                "Сошлось" if is_conv else f"Δ/σ={abs(m.max_shift_esd):.2f}",
+                theme=theme,
+            )
+            c2_sub_main = f"{chi2_str} · {rexp_str}"
+            c2_sub_muted = f"Max Δ/σ = {abs(m.max_shift_esd):.3f} · N_vars = {m.n_vars}"
+        else:
+            c2_badge = severity_badge_html("NEUTRAL", chi2_str, theme=theme)
+            c2_sub_main = rexp_str
+            c2_sub_muted = f"Параметров (N_vars): {m.n_vars}"
         _render_kpi_card(
             "GOF / χ²",
-            severity_badge_html("NEUTRAL", chi2_str, theme=theme),
+            c2_badge,
             gof_str,
-            rexp_str,
-            f"Параметров (N_vars): {m.n_vars}",
+            c2_sub_main,
+            c2_sub_muted,
         )
 
     # 3. Карточка Параметры / Фазы
@@ -303,27 +316,48 @@ def render_atoms_editor(
     with col_help2:
         render_param_help("atom_uiso", label="Uiso ?")
 
+    is_coupled_active = session.has_coupled_uiso_constraint(phase_name)
+    if is_coupled_active:
+        st.markdown(
+            f'{severity_badge_html("INFO", f"Активен связанный общий U_iso (Equiv) для {phase_name}", theme=theme)}',
+            unsafe_allow_html=True,
+        )
+
     # Групповое управление U_iso (аналог B_overall) и быстрая очистка флагов
     st.caption("Групповое уточнение тепловых факторов U_iso (аналог B_overall):")
-    g1, g2, g3 = st.columns(3, gap="small")
+    use_coupled = st.checkbox(
+        "Связывать выбранные атомы одной переменной U_iso (ограничение Equiv)",
+        value=is_coupled_active,
+        key=f"chk_coupled_u_{phase_name}_v{state_version}",
+    )
+
+    g1, g2, g3, g4 = st.columns(4, gap="small")
     if g1.button(
+        "Общий U_iso (Equiv)",
+        key=f"btn_grp_u_equiv_{phase_name}_v{state_version}",
+        type="secondary",
+        width="stretch",
+    ):
+        session.set_group_uiso_refinement(phase_name, refine_u=True, coupled=True)
+        return True
+    if g2.button(
         "U_iso для всех атомов",
         key=f"btn_grp_u_all_{phase_name}_v{state_version}",
         type="secondary",
         width="stretch",
     ):
-        session.set_group_uiso_refinement(phase_name, refine_u=True)
+        session.set_group_uiso_refinement(phase_name, refine_u=True, coupled=use_coupled)
         return True
-    if g2.button(
-        "U_iso только для тяжёлых",
+    if g3.button(
+        "U_iso (тяж.)",
         key=f"btn_grp_u_heavy_{phase_name}_v{state_version}",
         type="secondary",
         width="stretch",
     ):
-        session.set_group_uiso_refinement(phase_name, refine_u=True, heavy_only=True)
+        session.set_group_uiso_refinement(phase_name, refine_u=True, heavy_only=True, coupled=use_coupled)
         return True
-    if g3.button(
-        "Снять все флаги (X/U/F)",
+    if g4.button(
+        "Снять все флаги",
         key=f"btn_grp_clear_{phase_name}_v{state_version}",
         type="secondary",
         width="stretch",
@@ -345,7 +379,9 @@ def render_atoms_editor(
             disabled=not selected_elems,
             width="stretch",
         ):
-            session.set_group_uiso_refinement(phase_name, refine_u=True, elements=selected_elems)
+            session.set_group_uiso_refinement(
+                phase_name, refine_u=True, elements=selected_elems, coupled=use_coupled
+            )
             return True
         if ge3.button(
             "Выкл. U_iso",
@@ -353,22 +389,30 @@ def render_atoms_editor(
             disabled=not selected_elems,
             width="stretch",
         ):
-            session.set_group_uiso_refinement(phase_name, refine_u=False, elements=selected_elems)
+            session.set_group_uiso_refinement(
+                phase_name, refine_u=False, elements=selected_elems, coupled=False
+            )
             return True
 
     rows = []
     for a in atoms:
         flags = a.refine_flags.upper()
+        x_esd = a.x_esd if ("X" in flags or a.x_esd) else None
+        y_esd = a.y_esd if ("X" in flags or a.y_esd) else None
+        z_esd = a.z_esd if ("X" in flags or a.z_esd) else None
+        f_esd = a.frac_esd if ("F" in flags or a.frac_esd) else None
+        u_esd = a.u_iso_esd if ("U" in flags or a.u_iso_esd) else None
+        b_esd = (EIGHT_PI_SQ * float(u_esd)) if (u_esd is not None and float(u_esd) > 0.0) else None
         rows.append(
             {
                 "Метка": a.label,
                 "Элемент": a.element,
-                "x": round(a.x, 5),
-                "y": round(a.y, 5),
-                "z": round(a.z, 5),
-                "frac": round(a.frac, 4),
-                "U_iso (Å²)": round(a.u_iso, 4),
-                "B_iso (Å²)": round(a.b_iso, 2),
+                "x": format_val_esd(a.x, x_esd, fixed_decimals=5),
+                "y": format_val_esd(a.y, y_esd, fixed_decimals=5),
+                "z": format_val_esd(a.z, z_esd, fixed_decimals=5),
+                "frac": format_val_esd(a.frac, f_esd, fixed_decimals=4),
+                "U_iso (Å²)": format_val_esd(a.u_iso, u_esd, fixed_decimals=4),
+                "B_iso (Å²)": format_val_esd(a.b_iso, b_esd, fixed_decimals=2),
                 "Тип": a.adp_type,
                 "XYZ": "X" in flags,
                 "U_iso": "U" in flags,
@@ -383,12 +427,12 @@ def render_atoms_editor(
         hide_index=True,
         disabled=["Метка", "Элемент", "x", "y", "z", "frac", "U_iso (Å²)", "B_iso (Å²)", "Тип"],
         column_config={
-            "x": st.column_config.NumberColumn(format="%.5f"),
-            "y": st.column_config.NumberColumn(format="%.5f"),
-            "z": st.column_config.NumberColumn(format="%.5f"),
-            "frac": st.column_config.NumberColumn(format="%.4f"),
-            "U_iso (Å²)": st.column_config.NumberColumn(format="%.4f"),
-            "B_iso (Å²)": st.column_config.NumberColumn(format="%.2f"),
+            "x": st.column_config.TextColumn("x"),
+            "y": st.column_config.TextColumn("y"),
+            "z": st.column_config.TextColumn("z"),
+            "frac": st.column_config.TextColumn("frac"),
+            "U_iso (Å²)": st.column_config.TextColumn("U_iso (Å²)"),
+            "B_iso (Å²)": st.column_config.TextColumn("B_iso (Å²)"),
             "XYZ": st.column_config.CheckboxColumn("Уточн. XYZ"),
             "U_iso": st.column_config.CheckboxColumn("Уточн. U_iso"),
             "Frac": st.column_config.CheckboxColumn("Уточн. Frac"),
@@ -484,6 +528,8 @@ def render_results_and_phases_tab(
                     "Фаза": ph.name,
                     "Пр. группа": ph.space_group,
                     "Массовая доля (wt.%)": wt_str,
+                    "R_F (%)": f"{ph.rf:.2f}" if ph.rf is not None else "—",
+                    "R_F² (%)": f"{ph.rf2:.2f}" if ph.rf2 is not None else "—",
                     "Рефлексов": len(ph.reflections),
                 }
             )
@@ -503,6 +549,30 @@ def render_results_and_phases_tab(
             st.dataframe(pd.DataFrame(corr_rows), width="stretch", hide_index=True)
         else:
             st.success("Корреляций с |r| > 0.85 не обнаружено.")
+
+    atom_rows = build_atoms_rows(result, active_only=True)
+    if atom_rows:
+        st.markdown("**Атомные координаты и тепловые параметры (стандарт IUCr `val(esd)`)**")
+        df_atoms = pd.DataFrame(
+            [
+                {
+                    "Фаза": r.phase,
+                    "Атом": r.label,
+                    "Элем.": r.element,
+                    "Кратн.": r.mult,
+                    "x": r.x_str,
+                    "y": r.y_str,
+                    "z": r.z_str,
+                    "frac": r.frac_str,
+                    "U_iso/U_eq (Å²)": r.u_iso_str,
+                    "B_iso (Å²)": r.b_iso_str,
+                    "ADP": r.adp_type,
+                    "Флаги": r.refine_flags or "fix",
+                }
+                for r in atom_rows
+            ]
+        )
+        st.dataframe(df_atoms, width="stretch", hide_index=True)
 
 
 def render_history_and_glossary_tab(session: Optional[RietveldSession]) -> Optional[int]:

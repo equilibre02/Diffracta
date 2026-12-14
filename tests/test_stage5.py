@@ -50,7 +50,7 @@ from ui.styles import (
 )
 
 
-def test_theme_and_modules() -> None:
+def _check_theme_and_modules() -> None:
     print("\n[1] Проверка .streamlit/config.toml и стилей shadcn/ui Neutral Dark:")
     cfg_path = PROJECT_ROOT / ".streamlit" / "config.toml"
     assert cfg_path.exists(), f"Не найден {cfg_path}"
@@ -89,7 +89,7 @@ def test_theme_and_modules() -> None:
     print("  OK | Стили Neutral Dark / Light, белая кнопка shadcn, SVG-логотип и статус-точки проверены.")
 
 
-def test_plotly_builders() -> None:
+def _check_plotly_builders() -> None:
     print("\n[2] Проверка адаптивных Plotly-графиков (прозрачный фон + тонкая гориз. сетка + Excluded Regions):")
     sess = RietveldSession("stage5_plotly_check", workspace_root=DEFAULT_WORKSPACE_DIR)
     data = sess.load_data(
@@ -143,7 +143,7 @@ def test_plotly_builders() -> None:
     print("  OK | Графики Plotly (dark & light, прозрачный фон, тонкая гориз. сетка, linear/sqrt/log) проверены.")
 
 
-def test_bugfixes_and_fullprof_engine() -> None:
+def _check_bugfixes_and_fullprof_engine() -> None:
     print("\n[3] Проверка исправления KeyError: 'Controls' и новых FullProf-параметров в движке:")
     sess = RietveldSession("stage5_fullprof_check", workspace_root=DEFAULT_WORKSPACE_DIR)
     sess.load_data(
@@ -210,7 +210,7 @@ def test_bugfixes_and_fullprof_engine() -> None:
     print("  OK | Excluded Regions, Transparency, U/V/W/X/Y, Damping и групповое U_iso работают на GSAS-II.")
 
 
-def test_streamlit_apptest_flow() -> None:
+def _check_streamlit_apptest_flow() -> None:
     print("\n[4] Сквозной smoke-тест интерфейса и регресс-тесты через AppTest:")
     at = AppTest.from_file(str(PROJECT_ROOT / "app.py"), default_timeout=90)
     at.run()
@@ -346,10 +346,10 @@ def test_stage5() -> None:
     print("RIETVELDPILOT — ВЕРИФИКАЦИЯ ЭТАПА 5 (UI + Тёмная тема + Регресс-тесты + FullProf)")
     print("=" * 84)
 
-    test_theme_and_modules()
-    test_plotly_builders()
-    test_bugfixes_and_fullprof_engine()
-    test_streamlit_apptest_flow()
+    _check_theme_and_modules()
+    _check_plotly_builders()
+    _check_bugfixes_and_fullprof_engine()
+    _check_streamlit_apptest_flow()
 
     print("\n" + "=" * 84)
     print("ВСЕ ПРОВЕРКИ ЭТАПА 5 ПРОЙДЕНЫ УСПЕШНО (0 ОШИБОК)")

@@ -516,7 +516,7 @@ def load_and_convert_diffraction_data(
 
 
 def parse_fullprof_irf(irf_path: Path) -> FullProfIRF:
-    """Парсит файл функции разрешения прибора FullProf .irf (IRESO=1, NPROF=7)."""
+    """Парсит файл функции разрешения прибора FullProf .irf (IRESO=1, CW NPROF=7 или NPROF=5)."""
     path = Path(irf_path)
     if not path.exists():
         raise FileNotFoundError(f"Приборный файл .irf не найден: {path}")
@@ -537,8 +537,10 @@ def parse_fullprof_irf(irf_path: Path) -> FullProfIRF:
     th_step: Optional[float] = None
     th_max: Optional[float] = None
     profile_coeffs: Optional[list[float]] = None
+    tof_keywords_found: list[str] = []
 
     re_ireso = re.compile(r"ireso\s*=?\s*(\d+)", re.IGNORECASE)
+    tof_keywords = {"D2TOF", "DTT1", "DTT2", "ALFBE", "TOF"}
 
     for raw_line in lines:
         stripped = raw_line.strip()
@@ -558,6 +560,15 @@ def parse_fullprof_irf(irf_path: Path) -> FullProfIRF:
 
         tokens = active.split()
         keyword = tokens[0].upper()
+
+        if keyword in tof_keywords:
+            tof_keywords_found.append(keyword)
+            continue
+
+        if keyword == "IRESO":
+            if len(tokens) >= 2:
+                ireso = int(float(tokens[1]))
+            continue
 
         if keyword == "WAVE":
             nums = [_parse_float(tok) for tok in tokens[1:]]
@@ -597,21 +608,30 @@ def parse_fullprof_irf(irf_path: Path) -> FullProfIRF:
                 s_l, d_l = nums[0], 0.0
 
         else:
-            # Строка числовых коэффициентов Uins Vins Wins Xins Yins [Zins]
+            # Строка числовых коэффициентов Uins Vins Wins [Xins Yins Zins]
             try:
                 nums = [_parse_float(tok) for tok in tokens]
             except ValueError:
                 continue
-            if len(nums) in (5, 6):
+            if len(nums) in (3, 4, 5, 6):
                 profile_coeffs = nums
 
+    if tof_keywords_found or ireso in (5, 6) or nprof in (9, 10, 13, 14):
+        raise ValueError(
+            f"Времяпролетные (TOF) / импульсно-нейтронные профили не поддерживаются "
+            f"(IRESO={ireso}, NPROF={nprof}, маркеры={tof_keywords_found}) в {path.name}. "
+            "RietveldPilot работает только с монохроматическим CW рентгеновским излучением "
+            "(IRESO=1, NPROF=7 или NPROF=5)."
+        )
     if ireso != 1:
         raise ValueError(
-            f"Поддерживается только формат FullProf IRESO=1 (получено IRESO={ireso}) в {path.name}."
+            f"Табличный/сплайновый формат разрешения FullProf IRESO={ireso} в {path.name} "
+            "не поддерживается; ожидается параметрический формат IRESO=1."
         )
-    if nprof is not None and nprof != 7:
+    if nprof is not None and nprof not in (5, 7):
         raise ValueError(
-            f"Поддерживается только профиль TCH pseudo-Voigt NPROF=7 (получено NPROF={nprof}) в {path.name}."
+            f"Неподдерживаемый тип профиля NPROF={nprof} в {path.name}. "
+            "Поддерживаются CW рентгеновские профили NPROF=7 (TCH pseudo-Voigt) и NPROF=5 (pseudo-Voigt)."
         )
     if lambda1 is None:
         raise ValueError(f"В файле {path.name} отсутствует строка WAVE с длиной волны.")
@@ -620,8 +640,8 @@ def parse_fullprof_irf(irf_path: Path) -> FullProfIRF:
             f"В файле {path.name} не найдена строка коэффициентов Uins Vins Wins Xins Yins [Zins]."
         )
 
-    u_ins, v_ins, w_ins, x_ins, y_ins = profile_coeffs[:5]
-    z_ins = profile_coeffs[5] if len(profile_coeffs) >= 6 else 0.0
+    padded = list(profile_coeffs) + [0.0] * max(0, 6 - len(profile_coeffs))
+    u_ins, v_ins, w_ins, x_ins, y_ins, z_ins = padded[:6]
 
     return FullProfIRF(
         source_path=path,
@@ -659,13 +679,96 @@ def convert_cthm_to_gsas_polariz(cthm: float) -> float:
     return 1.0 / (1.0 + cthm)
 
 
+def _convert_nprof5_to_gsas_tch(irf: FullProfIRF) -> tuple[float, float, float, float, float, float]:
+    """Проецирует профиль FullProf NPROF=5 (pseudo-Voigt) в эквивалентный TCH (GSAS-II)."""
+    if abs(irf.shape_params[0]) > 1e-12 or abs(irf.shape_params[1]) > 1e-12:
+        eta0, x_eta = irf.shape_params[0], irf.shape_params[1]
+    else:
+        eta0, x_eta = irf.x_ins, irf.y_ins
+
+    if abs(eta0) < 1e-12 and abs(x_eta) < 1e-12:
+        return (
+            irf.u_ins * GAUSS_FP_TO_GSAS,
+            irf.v_ins * GAUSS_FP_TO_GSAS,
+            irf.w_ins * GAUSS_FP_TO_GSAS,
+            0.0,
+            0.0,
+            0.0,
+        )
+
+    tth_min = max(float(irf.th_min if irf.th_min is not None else 10.0), 5.0)
+    tth_max = min(float(irf.th_max if irf.th_max is not None else 120.0), 135.0)
+    if tth_max <= tth_min:
+        tth_min, tth_max = 10.0, 120.0
+
+    two_theta = np.linspace(tth_min, tth_max, 200)
+    theta_rad = np.radians(0.5 * two_theta)
+    tan_th = np.tan(theta_rad)
+    sec_th = 1.0 / np.cos(theta_rad)
+
+    h_sq = np.maximum(
+        irf.u_ins * (tan_th**2) + irf.v_ins * tan_th + irf.w_ins,
+        1.0e-8,
+    )
+    h_tot = np.sqrt(h_sq)
+    eta_vals = np.clip(eta0 + x_eta * two_theta, 0.0, 1.0)
+
+    hg_arr = np.empty_like(h_tot)
+    hl_arr = np.empty_like(h_tot)
+    for idx, (h_i, eta_i) in enumerate(zip(h_tot, eta_vals)):
+        # Обращаем монотонный полином TCH eta(r) = 1.36603*r - 0.47719*r^2 + 0.11116*r^3
+        lo_r, hi_r = 0.0, 1.0
+        for _ in range(50):
+            mid = 0.5 * (lo_r + hi_r)
+            eta_mid = 1.36603 * mid - 0.47719 * (mid**2) + 0.11116 * (mid**3)
+            if eta_mid < eta_i:
+                lo_r = mid
+            else:
+                hi_r = mid
+        r_i = 0.5 * (lo_r + hi_r)
+
+        # Обращаем уравнение TCH 5-й степени для нормированного s = H_G / H
+        lo_s, hi_s = 0.0, 1.0
+        for _ in range(50):
+            mid = 0.5 * (lo_s + hi_s)
+            val_s = (
+                mid**5
+                + 2.69269 * (mid**4) * r_i
+                + 2.42843 * (mid**3) * (r_i**2)
+                + 4.47163 * (mid**2) * (r_i**3)
+                + 0.07842 * mid * (r_i**4)
+                + (r_i**5)
+            )
+            if val_s < 1.0:
+                lo_s = mid
+            else:
+                hi_s = mid
+        s_i = 0.5 * (lo_s + hi_s)
+
+        hg_arr[idx] = s_i * h_i
+        hl_arr[idx] = r_i * h_i
+
+    a_gauss = np.column_stack([tan_th**2, tan_th, np.ones_like(tan_th)])
+    uvw_fp, _, _, _ = np.linalg.lstsq(a_gauss, hg_arr**2, rcond=None)
+    u_gsas = float(uvw_fp[0]) * GAUSS_FP_TO_GSAS
+    v_gsas = float(uvw_fp[1]) * GAUSS_FP_TO_GSAS
+    w_gsas = float(uvw_fp[2]) * GAUSS_FP_TO_GSAS
+
+    a_lor = np.column_stack([sec_th, tan_th, np.ones_like(tan_th)])
+    xyz_fp, _, _, _ = np.linalg.lstsq(a_lor, hl_arr, rcond=None)
+    x_gsas = float(xyz_fp[0]) * LORENTZ_FP_TO_GSAS
+    y_gsas = float(xyz_fp[1]) * LORENTZ_FP_TO_GSAS
+    z_gsas = float(xyz_fp[2]) * LORENTZ_FP_TO_GSAS
+    return u_gsas, v_gsas, w_gsas, x_gsas, y_gsas, z_gsas
+
+
 def convert_irf_to_instprm(
     irf_path: Path,
     workspace_dir: Path = DEFAULT_WORKSPACE_DIR,
     radiation_override: Optional[RadiationMetadata] = None,
     output_name: Optional[str] = None,
 ) -> IRFConversionResult:
-    """Конвертирует FullProf .irf (IRESO=1, NPROF=7) в GSAS-II .instprm (CW X-ray).
+    """Конвертирует FullProf .irf (IRESO=1, NPROF=7 или NPROF=5) в GSAS-II .instprm (CW X-ray).
 
     Если передан `radiation_override` из экспериментального .txt (ДРОН-8Т)
     и в нем указаны Lambda1 / Lambda2 / R, они имеют приоритет над значениями из .irf.
@@ -692,17 +795,24 @@ def convert_irf_to_instprm(
         ratio = irf.ratio if (lam2 is not None and irf.ratio is not None) else (0.5 if lam2 else None)
         wavelength_source = "irf"
 
-    # 1. Гауссовы параметры: град^2 (FWHM^2) -> сантиград^2 (sigma^2)
-    u_gsas = irf.u_ins * GAUSS_FP_TO_GSAS
-    v_gsas = irf.v_ins * GAUSS_FP_TO_GSAS
-    w_gsas = irf.w_ins * GAUSS_FP_TO_GSAS
+    if irf.nprof == 7:
+        # 1. Гауссовы параметры: град^2 (FWHM^2) -> сантиград^2 (sigma^2)
+        u_gsas = irf.u_ins * GAUSS_FP_TO_GSAS
+        v_gsas = irf.v_ins * GAUSS_FP_TO_GSAS
+        w_gsas = irf.w_ins * GAUSS_FP_TO_GSAS
 
-    # 2. Лоренцевы параметры: X и Y поменяны местами! Перевод из град в сантиград (* 100)
-    # FullProf: Gamma_L = X_FP * tan(theta) + Y_FP / cos(theta)
-    # GSAS-II:  gamma   = X_GSAS / cos(theta) + Y_GSAS * tan(theta) + Z_GSAS
-    x_gsas = irf.y_ins * LORENTZ_FP_TO_GSAS
-    y_gsas = irf.x_ins * LORENTZ_FP_TO_GSAS
-    z_gsas = irf.z_ins * LORENTZ_FP_TO_GSAS
+        # 2. Лоренцевы параметры: X и Y поменяны местами! Перевод из град в сантиград (* 100)
+        # FullProf: Gamma_L = X_FP * tan(theta) + Y_FP / cos(theta)
+        # GSAS-II:  gamma   = X_GSAS / cos(theta) + Y_GSAS * tan(theta) + Z_GSAS
+        x_gsas = irf.y_ins * LORENTZ_FP_TO_GSAS
+        y_gsas = irf.x_ins * LORENTZ_FP_TO_GSAS
+        z_gsas = irf.z_ins * LORENTZ_FP_TO_GSAS
+        note_uvw = ("U_FP * 10000 / (8 ln 2)", "V_FP * 10000 / (8 ln 2)", "W_FP * 10000 / (8 ln 2)")
+        note_xyz = ("100 * Y_FP (swap X<->Y!)", "100 * X_FP (swap X<->Y!)", "100 * Z_FP")
+    else:
+        u_gsas, v_gsas, w_gsas, x_gsas, y_gsas, z_gsas = _convert_nprof5_to_gsas_tch(irf)
+        note_uvw = ("NPROF=5 TCH projection", "NPROF=5 TCH projection", "NPROF=5 TCH projection")
+        note_xyz = ("NPROF=5 TCH projection", "NPROF=5 TCH projection", "NPROF=5 TCH projection")
 
     # 3. Асимметрия: SH/L = S_L + D_L (при 0.0 -> безопасный малый минимум 0.002)
     raw_shl = irf.s_l + irf.d_l
@@ -780,42 +890,42 @@ def convert_irf_to_instprm(
             "irf_value": f"{irf.u_ins:.6f}",
             "gsas_param": "U (cdeg^2 sigma^2)",
             "gsas_value": f"{instprm.U:.6f}",
-            "note": "U_FP * 10000 / (8 ln 2)",
+            "note": note_uvw[0],
         },
         {
             "irf_param": "Vins (deg^2 FWHM^2)",
             "irf_value": f"{irf.v_ins:.6f}",
             "gsas_param": "V (cdeg^2 sigma^2)",
             "gsas_value": f"{instprm.V:.6f}",
-            "note": "V_FP * 10000 / (8 ln 2)",
+            "note": note_uvw[1],
         },
         {
             "irf_param": "Wins (deg^2 FWHM^2)",
             "irf_value": f"{irf.w_ins:.6f}",
             "gsas_param": "W (cdeg^2 sigma^2)",
             "gsas_value": f"{instprm.W:.6f}",
-            "note": "W_FP * 10000 / (8 ln 2)",
+            "note": note_uvw[2],
         },
         {
-            "irf_param": "Yins (deg, 1/cos th)",
-            "irf_value": f"{irf.y_ins:.6f}",
+            "irf_param": "Yins (deg, 1/cos th)" if irf.nprof == 7 else "Eta0 (NPROF=5)",
+            "irf_value": f"{irf.y_ins:.6f}" if irf.nprof == 7 else f"{(irf.shape_params[0] if (abs(irf.shape_params[0]) > 1e-12 or abs(irf.shape_params[1]) > 1e-12) else irf.x_ins):.6f}",
             "gsas_param": "X (cdeg, 1/cos th)",
             "gsas_value": f"{instprm.X:.6f}",
-            "note": "100 * Y_FP (swap X<->Y!)",
+            "note": note_xyz[0],
         },
         {
-            "irf_param": "Xins (deg, tan th)",
-            "irf_value": f"{irf.x_ins:.6f}",
+            "irf_param": "Xins (deg, tan th)" if irf.nprof == 7 else "X_eta (NPROF=5)",
+            "irf_value": f"{irf.x_ins:.6f}" if irf.nprof == 7 else f"{(irf.shape_params[1] if (abs(irf.shape_params[0]) > 1e-12 or abs(irf.shape_params[1]) > 1e-12) else irf.y_ins):.6f}",
             "gsas_param": "Y (cdeg, tan th)",
             "gsas_value": f"{instprm.Y:.6f}",
-            "note": "100 * X_FP (swap X<->Y!)",
+            "note": note_xyz[1],
         },
         {
             "irf_param": "Zins (deg)",
             "irf_value": f"{irf.z_ins:.6f}",
             "gsas_param": "Z (cdeg)",
             "gsas_value": f"{instprm.Z:.6f}",
-            "note": "100 * Z_FP",
+            "note": note_xyz[2],
         },
         {
             "irf_param": "ASYM S_L + D_L",

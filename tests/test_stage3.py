@@ -109,7 +109,7 @@ def _make_clean_synthetic_result() -> RefinementResult:
     )
 
 
-def test_glossary_completeness() -> None:
+def _check_glossary_completeness() -> None:
     print("\n[1] Проверка полноты научного справочника core/glossary.py:")
     missing = [k for k in REQUIRED_GLOSSARY_KEYS if k not in GLOSSARY]
     assert not missing, f"Отсутствуют обязательные ключи в GLOSSARY: {missing}"
@@ -137,7 +137,7 @@ def test_glossary_completeness() -> None:
     # Проверяем фильтрацию по шагам и обработку неизвестного ключа
     metrics_entries = get_glossary_by_stage("Метрики")
     assert set(metrics_entries.keys()) == {"rwp", "rp", "rexp", "gof_chi2", "esd"}
-    for new_key in ("excluded_regions", "instrument_uvwxy", "transparency", "damping"):
+    for new_key in ("excluded_regions", "instrument_uvwxy", "transparency", "damping", "max_shift_esd"):
         assert new_key in GLOSSARY, f"Отсутствует новая карточка справочника: {new_key}"
     try:
         get_glossary_entry("nonexistent_key")
@@ -148,7 +148,7 @@ def test_glossary_completeness() -> None:
     print(f"  OK | Все {len(REQUIRED_GLOSSARY_KEYS)} обязательных универсальных карточек присутствуют и заполнены.")
 
 
-def test_real_zif8_critic() -> None:
+def _check_real_zif8_critic() -> None:
     print("\n[2] Аудит реальных шагов уточнения ZIF-8 3.1.txt через RietveldSession + Критик:")
     data_txt = DEFAULT_SAMPLES_DIR / "ZIF-8 3.1.txt"
     cif_path = DEFAULT_SAMPLES_DIR / "zif-8.cif"
@@ -224,7 +224,7 @@ def test_real_zif8_critic() -> None:
     )
 
 
-def test_synthetic_edge_cases() -> None:
+def _check_synthetic_edge_cases() -> None:
     print("\n[3] Юнит-тесты синтетических кейсов диагностики:")
 
     # 3.1 Чистый шаг -> OK
@@ -325,9 +325,9 @@ def test_stage3() -> None:
     print("RIETVELDPILOT — ВЕРИФИКАЦИЯ ЭТАПА 3 (core/glossary.py и core/diagnostics.py)")
     print("=" * 84)
 
-    test_glossary_completeness()
-    test_real_zif8_critic()
-    test_synthetic_edge_cases()
+    _check_glossary_completeness()
+    _check_real_zif8_critic()
+    _check_synthetic_edge_cases()
 
     print("\n" + "=" * 84)
     print("ВСЕ ПРОВЕРКИ ЭТАПА 3 ПРОЙДЕНЫ УСПЕШНО (0 ОШИБОК)")

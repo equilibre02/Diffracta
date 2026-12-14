@@ -6,16 +6,17 @@
 
 ## Основные возможности
 - **Реальный движок `GSASIIscriptable`:** вся математика Ритвельда/Ле Беля, расчёт структурных факторов, ковариационной матрицы и ESD выполняются в настоящем проекте `.gpx` без заглушек и самописных аппроксимаций.
-- **Поддержка дифрактометра ДРОН-8Т и FullProf `.irf`:** автоматический парсер `.txt` ДРОН-8Т (UTF-8 / Windows-1251, точка/запятая), `.xy` / `.xye` с пуассоновскими ошибками $\sigma = \sqrt{\max(I, 1)}$ и строгий пересчёт инструментального профиля `.irf` ($U, V, W, X, Y, Z, \text{SH/L}, \text{Polariz.}$) в `.instprm` GSAS-II с подстановкой $\lambda_1, \lambda_2, R$ из эксперимента.
+- **Поддержка дифрактометра ДРОН-8Т и FullProf `.irf`:** автоматический парсер `.txt` ДРОН-8Т (UTF-8 / Windows-1251, точка/запятая), `.xy` / `.xye` с пуассоновскими ошибками $\sigma = \sqrt{\max(I, 1)}$ и строгий пересчёт инструментального профиля `.irf` (CW X-ray `NPROF=7` и `NPROF=5` $\to$ $U, V, W, X, Y, Z, \text{SH/L}, \text{Polariz.}$, с явной диагностикой при подаче TOF/`IRESO!=1`) в `.instprm` GSAS-II с подстановкой $\lambda_1, \lambda_2, R$ из эксперимента.
+- **Персистентность и импорт проектов `.gpx`:** сохранение метаданных истории (`history_meta.json`), повторное открытие существующих сессий из `workspace/` и импорт внешних файлов `.gpx` через боковую панель с полным восстановлением состояния и отката `Undo`.
 - **Полный набор параметров (уровень FullProf):**
   - диапазон $2\theta$ (`Limits`), исключённые области $2\theta$ (`Excluded Regions`), полиномиальный фон Чебышева (`3..24`) и фоновые пики (`BackPeak`) для аморфного гало;
   - 1..N фаз `.cif` с автоматической защитой от вырождения матрицы (`Histogram Scale` для 1 фазы ↔ `HAP Scale` для $\ge 2$ фаз и количественного фазового анализа QPA, `wt.% ± ESD`);
   - параметры элементарной ячейки с учётом симметрии, `Zero-shift`, опциональные `Sample displacement` и `Transparency`;
   - уширение образца (`Size`, `Mustrain`), асимметрия `SH/L` и опциональное ручное уточнение инструментальных `U, V, W, X, Y`;
-  - преимущественная ориентация (`March–Dollase`), поатомные флаги (`XYZ / U_iso / Frac`) и групповое уточнение $U_{iso}$ (аналог $B_{\text{overall}}$);
-  - демпфирование МНК (`Damping 0.0..0.9`) и пошаговые чекпоинты с откатом `Undo` в `workspace/<session>/history/`.
-- **«Научный критик» и справочник:** автоматический физический аудит каждого шага (рост $R_{wp}$, отрицательные `Mustrain`/`U_iso`, размер ОКР `< 2` нм, конфликт `Zero + Displacement`, сильные корреляции $|r| > 0.85$ с расшифровкой на русский, предохранитель координат лёгких атомов) + встроенный справочник по стандартам IUCr.
-- **Экспорт уровня научных журналов:** графики Matplotlib (`300/600 DPI PNG` и `SVG` в стилях `IUCr` / `ACS` / `Elsevier` на белом фоне), таблицы с погрешностями по правилу IUCr `val(esd)` (`CSV`, `Markdown`, `LaTeX booktabs`), `.gpx`, уточнённые `.cif` и единый `ZIP`-пакет для статьи.
+  - преимущественная ориентация (`March–Dollase`), поатомные флаги (`XYZ / U_iso / Frac`) с реальными ESD в формате `val(esd)` и два режима группового уточнения $U_{iso}$: независимый и связанный (`Equiv`-ограничение GSAS-II, аналог $B_{\text{overall}}$);
+  - контроль сходимости МНК ($\text{Max }\Delta/\sigma$, статус `converged`), структурные факторы по фазам ($R_F$, $R_F^2$), демпфирование (`Damping 0.0..0.9`) и пошаговые чекпоинты с откатом `Undo` в `workspace/<session>/history/`.
+- **«Научный критик» и справочник:** автоматический физический аудит каждого шага (рост $R_{wp}$, несходимость `NOT_CONVERGED`, отрицательные `Mustrain`/`U_iso`, размер ОКР `< 2` нм, конфликт `Zero + Displacement`, сильные корреляции $|r| > 0.85$ с расшифровкой на русский, предохранитель координат лёгких атомов) + встроенный справочник по стандартам IUCr.
+- **Экспорт уровня научных журналов:** графики Matplotlib (`300/600 DPI PNG` и `SVG` в стилях `IUCr` / `ACS` / `Elsevier` на белом фоне), сводные и поатомные таблицы с погрешностями по правилу IUCr `val(esd)` (`CSV`, `Markdown`, `LaTeX booktabs`), `.gpx`, уточнённые `.cif` и единый `ZIP`-пакет для статьи (`summary.*`, `atoms_<phase>.*`, графики, `.cif`, `.gpx`).
 - **Интерфейс `shadcn/ui Dashboard`:** строгий тёмный монохром по умолчанию (`Neutral Dark`) и светлая тема (`Neutral Light`) с переключением в шапке, интерактивные графики `Plotly` со шкалами `Линейная / √I / Log`, полностью офлайн без внешних CDN.
 
 ---
@@ -105,15 +106,16 @@ conda activate rietveld_app
 │   ├── dron_parser.py          # Парсер ДРОН-8Т (.txt), .xy/.xye и конвертер .irf -> .instprm
 │   ├── gsas_engine.py          # Обертка над GSASIIscriptable, бэкапы .gpx, Undo, параметры FullProf
 │   ├── diagnostics.py          # «Научный критик» и перевод корреляций GSAS-II
-│   ├── glossary.py             # Научный справочник по PXRD и уточнению Ритвельда (25 карточек)
-│   └── exporter.py             # Экспорт IUCr val(esd), Matplotlib PNG/SVG, CSV/MD/LaTeX, CIF/ZIP
+│   ├── glossary.py             # Научный справочник по PXRD и уточнению Ритвельда
+│   └── exporter.py             # Экспорт IUCr val(esd), Matplotlib PNG/SVG, CSV/MD/LaTeX (сводка и атомы), CIF/ZIP
 ├── ui/
 │   ├── styles.py               # Дизайн-система shadcn/ui Dashboard (Neutral Dark / Light)
+│   ├── sidebar.py              # Боковая панель (сессии/.gpx, мастер шагов, параметры FullProf, запуск/Undo)
 │   ├── plots.py                # Интерактивные графики Plotly
 │   └── components.py           # KPI-карточки, диагностика, редактор атомов, журнал и справочник
 ├── data/                       # Входные данные и приборы [строго Read-Only]
 ├── docs/PLAN.md                # Журнал этапов разработки
-├── tests/                      # Автотесты этапов 1..6 (на реальных данных через GSASIIscriptable)
+├── tests/                      # Автотесты этапов 1..7 (совместимы с pytest и автономным запуском)
 ├── app.py                      # Главное приложение Streamlit
 ├── environment.yml             # Спецификация conda-среды rietveld_app
 └── run.bat                     # Умный запуск на Windows 11 (.\env\ или conda rietveld_app)
@@ -122,10 +124,17 @@ conda activate rietveld_app
 Запуск полного набора проверок:
 ```powershell
 conda activate rietveld_app
+pytest tests/ -v
+```
+
+Либо автономный запуск отдельных этапов:
+```powershell
+conda activate rietveld_app
 python tests/test_stage1.py
 python tests/test_stage2.py
 python tests/test_stage3.py
 python tests/test_stage4.py
 python tests/test_stage5.py
 python tests/test_stage6_validation.py
+python tests/test_stage7.py
 ```

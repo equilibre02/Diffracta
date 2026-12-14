@@ -31,7 +31,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 
 from core.dron_parser import RadiationMetadata
-from core.gsas_engine import ParamValue, RefinementResult, RietveldSession
+from core.gsas_engine import EIGHT_PI_SQ, ParamValue, RefinementResult, RietveldSession
 
 # Палитра для штрихов Брэгга отдельных фаз (контрастная и дружелюбная к печати)
 BRAGG_PHASE_COLORS: tuple[str, ...] = (
@@ -82,6 +82,24 @@ class SummaryRow:
     parameter: str
     value_str: str
     unit: str = ""
+
+
+@dataclass(frozen=True)
+class AtomTableRow:
+    """Строка кристаллографической таблицы атомных параметров в формате IUCr val(esd)."""
+
+    phase: str
+    label: str
+    element: str
+    mult: int
+    x_str: str
+    y_str: str
+    z_str: str
+    frac_str: str
+    u_iso_str: str
+    b_iso_str: str
+    adp_type: str
+    refine_flags: str
 
 
 def _sanitize_name(name: str) -> str:
@@ -475,6 +493,10 @@ def build_summary_rows(
         rows.append(SummaryRow("Метрики качества", "GOF", f"{m.gof:.3f}", ""))
     if m.chi2 is not None:
         rows.append(SummaryRow("Метрики качества", "chi^2", f"{m.chi2:.3f}", ""))
+    if m.max_shift_esd is not None:
+        rows.append(SummaryRow("Метрики качества", "Max shift/ESD", f"{m.max_shift_esd:.3f}", ""))
+        conv_lbl = "Да" if (m.converged and m.max_shift_esd <= 0.1) else "Требуются циклы"
+        rows.append(SummaryRow("Метрики качества", "Сходимость МНК", conv_lbl, ""))
 
     rows.append(SummaryRow("Глобальные параметры", "Zero-shift", _format_param_value(result.zero, 4), "°"))
     if result.sample_displacement.refined or abs(result.sample_displacement.value) > 1e-6:
@@ -493,6 +515,10 @@ def build_summary_rows(
             continue
         sec = f"Фаза: {ph.name}"
         rows.append(SummaryRow(sec, "Пространственная группа", ph.space_group or "—", ""))
+        if ph.rf is not None:
+            rows.append(SummaryRow(sec, "R_F (Брэгга)", f"{ph.rf:.2f}", "%"))
+        if ph.rf2 is not None:
+            rows.append(SummaryRow(sec, "R_F^2 (Брэгга)", f"{ph.rf2:.2f}", "%"))
         if ph.weight_fraction_pct is not None:
             wt_esd = ph.weight_fraction_esd_pct if (ph.weight_fraction_esd_pct and ph.weight_fraction_esd_pct > 0) else None
             wt_str = format_val_esd(ph.weight_fraction_pct, wt_esd, fixed_suffix=False, fixed_decimals=2)
@@ -632,6 +658,134 @@ def export_summary_latex(
     return text
 
 
+def build_atoms_rows(
+    result: RefinementResult,
+    phase_name: Optional[str] = None,
+    active_only: bool = True,
+) -> list[AtomTableRow]:
+    """Формирует строки таблицы атомных координат и U_iso/U_eq в стандарте IUCr val(esd)."""
+    rows: list[AtomTableRow] = []
+    for ph in result.phases.values():
+        if phase_name is not None and ph.name != phase_name:
+            continue
+        if phase_name is None and active_only and not ph.active:
+            continue
+        for atom in ph.atoms:
+            flags = atom.refine_flags.upper()
+            x_esd = atom.x_esd if ("X" in flags or atom.x_esd) else None
+            y_esd = atom.y_esd if ("X" in flags or atom.y_esd) else None
+            z_esd = atom.z_esd if ("X" in flags or atom.z_esd) else None
+            f_esd = atom.frac_esd if ("F" in flags or atom.frac_esd) else None
+            u_esd = atom.u_iso_esd if ("U" in flags or atom.u_iso_esd) else None
+            b_esd = (EIGHT_PI_SQ * float(u_esd)) if (u_esd is not None and float(u_esd) > 0.0) else None
+
+            rows.append(
+                AtomTableRow(
+                    phase=ph.name,
+                    label=atom.label,
+                    element=atom.element,
+                    mult=int(atom.mult),
+                    x_str=format_val_esd(atom.x, x_esd, fixed_suffix=False, fixed_decimals=5),
+                    y_str=format_val_esd(atom.y, y_esd, fixed_suffix=False, fixed_decimals=5),
+                    z_str=format_val_esd(atom.z, z_esd, fixed_suffix=False, fixed_decimals=5),
+                    frac_str=format_val_esd(atom.frac, f_esd, fixed_suffix=False, fixed_decimals=4),
+                    u_iso_str=format_val_esd(atom.u_iso, u_esd, fixed_suffix=False, fixed_decimals=4),
+                    b_iso_str=format_val_esd(atom.b_iso, b_esd, fixed_suffix=False, fixed_decimals=2),
+                    adp_type=atom.adp_type,
+                    refine_flags=atom.refine_flags.strip(),
+                )
+            )
+    return rows
+
+
+def export_atoms_csv(
+    rows: list[AtomTableRow],
+    output_path: Optional[Path] = None,
+) -> bytes:
+    """Экспортирует таблицу атомных координат и тепловых факторов в CSV (UTF-8-BOM)."""
+    sio = io.StringIO()
+    writer = csv.writer(sio, lineterminator="\n")
+    writer.writerow(["Фаза", "Метка", "Элемент", "Кратность", "x", "y", "z", "Заселенность", "U_iso/U_eq (Å²)", "B_iso (Å²)", "ADP", "Флаги"])
+    for r in rows:
+        writer.writerow([
+            r.phase, r.label, r.element, r.mult,
+            r.x_str, r.y_str, r.z_str, r.frac_str, r.u_iso_str, r.b_iso_str,
+            r.adp_type, r.refine_flags or "fix",
+        ])
+    payload = ("\ufeff" + sio.getvalue()).encode("utf-8")
+    if output_path is not None:
+        out = Path(output_path)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_bytes(payload)
+    return payload
+
+
+def export_atoms_markdown(
+    rows: list[AtomTableRow],
+    output_path: Optional[Path] = None,
+) -> str:
+    """Экспортирует таблицу атомных координат и U_iso/U_eq в Markdown."""
+    lines = [
+        "| Фаза | Атом | Элем. | Кратн. | x | y | z | frac | U_iso/U_eq (Å²) | B_iso (Å²) |",
+        "| :--- | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
+    ]
+    for r in rows:
+        lines.append(
+            f"| {r.phase} | `{r.label}` | {r.element} | {r.mult} | "
+            f"`{r.x_str}` | `{r.y_str}` | `{r.z_str}` | `{r.frac_str}` | `{r.u_iso_str}` | `{r.b_iso_str}` |"
+        )
+    text = "\n".join(lines) + "\n"
+    if output_path is not None:
+        out = Path(output_path)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(text, encoding="utf-8")
+    return text
+
+
+def export_atoms_latex(
+    rows: list[AtomTableRow],
+    caption: str = "Refined fractional atomic coordinates and isotropic displacement parameters.",
+    label: str = "tab:atomic_coordinates",
+    output_path: Optional[Path] = None,
+) -> str:
+    """Экспортирует таблицу атомных координат и U_iso/U_eq в LaTeX (`booktabs`)."""
+    lines = [
+        r"\begin{table}[htbp]",
+        r"  \centering",
+        f"  \\caption{{{_escape_latex(caption)}}}",
+        f"  \\label{{{label}}}",
+        r"  \begin{tabular}{llcllllll}",
+        r"    \toprule",
+        r"    Phase & Atom & Mult. & $x$ & $y$ & $z$ & Occ. & $U_{\mathrm{iso}}/U_{\mathrm{eq}}$ (\AA$^{2}$) & $B_{\mathrm{iso}}$ (\AA$^{2}$) \\",
+        r"    \midrule",
+    ]
+    prev_phase: Optional[str] = None
+    for r in rows:
+        if prev_phase is not None and r.phase != prev_phase:
+            lines.append(r"    \midrule")
+        ph_cell = _escape_latex(r.phase) if r.phase != prev_phase else ""
+        prev_phase = r.phase
+        lines.append(
+            f"    {ph_cell} & {_escape_latex(r.label)} & {r.mult} & "
+            f"{_escape_latex(r.x_str)} & {_escape_latex(r.y_str)} & {_escape_latex(r.z_str)} & "
+            f"{_escape_latex(r.frac_str)} & {_escape_latex(r.u_iso_str)} & {_escape_latex(r.b_iso_str)} \\\\"
+        )
+    lines.extend(
+        [
+            r"    \bottomrule",
+            r"  \end{tabular}",
+            r"\end{table}",
+            "",
+        ]
+    )
+    text = "\n".join(lines)
+    if output_path is not None:
+        out = Path(output_path)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(text, encoding="utf-8")
+    return text
+
+
 def export_gpx_copy(session: RietveldSession, output_path: Path) -> Path:
     """Сохраняет и копирует актуальный файл проекта GSAS-II (.gpx) по указанному пути."""
     src_gpx = session.export_gpx_path()
@@ -732,6 +886,23 @@ def export_article_bundle(
             zf.write(gpx_file, arcname="project.gpx")
             for cif_path in cif_files.values():
                 zf.write(cif_path, arcname=cif_path.name)
+            for ph in result.phases.values():
+                if not ph.active or not ph.atoms:
+                    continue
+                ph_rows = build_atoms_rows(result, phase_name=ph.name, active_only=False)
+                if not ph_rows:
+                    continue
+                safe_ph = _sanitize_name(ph.name)
+                zf.writestr(f"atoms_{safe_ph}.csv", export_atoms_csv(ph_rows))
+                zf.writestr(f"atoms_{safe_ph}.md", export_atoms_markdown(ph_rows).encode("utf-8"))
+                zf.writestr(
+                    f"atoms_{safe_ph}.tex",
+                    export_atoms_latex(
+                        ph_rows,
+                        caption=f"Atomic coordinates and displacement parameters for {ph.name}.",
+                        label=f"tab:atoms_{safe_ph}",
+                    ).encode("utf-8"),
+                )
         zip_bytes = zip_buf.getvalue()
     finally:
         shutil.rmtree(bundle_dir, ignore_errors=True)

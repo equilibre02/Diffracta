@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import contextlib
 import io
+import json
 import math
 import os
 import re
@@ -29,6 +30,7 @@ from core.dron_parser import (
     DEFAULT_WORKSPACE_DIR,
     DiffractionData,
     IRFConversionResult,
+    RadiationMetadata,
     convert_irf_to_instprm,
     create_default_instprm,
     load_and_convert_diffraction_data,
@@ -201,6 +203,8 @@ class PhaseResults:
     march_dollase_hkl: tuple[int, int, int]
     atoms: list[AtomInfo] = field(default_factory=list)
     reflections: list[BraggReflection] = field(default_factory=list)
+    rf: Optional[float] = None
+    rf2: Optional[float] = None
 
 
 @dataclass
@@ -313,6 +317,22 @@ def _compute_ueq(u_aniso: list[float], cell: dict[str, float]) -> float:
     return float(val / 3.0)
 
 
+def list_saved_sessions(workspace_root: Path = DEFAULT_WORKSPACE_DIR) -> list[str]:
+    """Возвращает имена сохраненных в workspace/ сессий с валидным непустым project.gpx."""
+    root = Path(workspace_root)
+    if not root.exists():
+        return []
+    found: list[tuple[float, str]] = []
+    for sub in root.iterdir():
+        if not sub.is_dir() or sub.name.startswith("_"):
+            continue
+        gpx_file = sub / "project.gpx"
+        if gpx_file.is_file() and gpx_file.stat().st_size > 0:
+            found.append((gpx_file.stat().st_mtime, sub.name))
+    found.sort(key=lambda item: item[0], reverse=True)
+    return [name for _, name in found]
+
+
 class RietveldSession:
     """Объектно-ориентированная обертка над GSASIIscriptable для пошагового уточнения PXRD."""
 
@@ -326,6 +346,7 @@ class RietveldSession:
         self.workspace_root: Path = Path(workspace_root)
         self.session_dir: Path = self.workspace_root / self.session_name
         self.history_dir: Path = self.session_dir / "history"
+        self.history_meta_path: Path = self.history_dir / "history_meta.json"
         self.session_dir.mkdir(parents=True, exist_ok=True)
         self.history_dir.mkdir(parents=True, exist_ok=True)
 
@@ -341,6 +362,11 @@ class RietveldSession:
         self._damping: float = 0.0
         self._step_counter: int = 0
         self._history: list[CheckpointRecord] = []
+
+    @staticmethod
+    def list_saved_sessions(workspace_root: Path = DEFAULT_WORKSPACE_DIR) -> list[str]:
+        """Возвращает имена сохраненных в workspace/ сессий с валидным непустым project.gpx."""
+        return list_saved_sessions(workspace_root=workspace_root)
 
     # ------------------------------------------------------------------
     # Инициализация проекта, защита от повреждения .gpx и безопасный Controls
@@ -508,6 +534,8 @@ class RietveldSession:
             self.gpx_path.unlink()
         for old_bak in self.history_dir.glob("*.gpx"):
             old_bak.unlink()
+        if self.history_meta_path.exists():
+            self.history_meta_path.unlink()
 
         self.gpx = self._g2sc.G2Project(newgpx=str(self.gpx_path))
         self.hist = self.gpx.add_powder_histogram(
@@ -536,6 +564,181 @@ class RietveldSession:
 
         return self.diffraction_data
 
+    def _reconstruct_diffraction_data_from_hist(
+        self,
+        sample_name_hint: Optional[str] = None,
+    ) -> DiffractionData:
+        """Восстанавливает DiffractionData из гистограммы загруженного .gpx проекта."""
+        x_arr = np.asarray(np.ma.getdata(self.hist.getdata("X")), dtype=np.float64)
+        y_arr = np.asarray(np.ma.getdata(self.hist.getdata("Yobs")), dtype=np.float64)
+        try:
+            yw = np.asarray(np.ma.getdata(self.hist.getdata("Yweight")), dtype=np.float64)
+            with np.errstate(divide="ignore", invalid="ignore"):
+                esd_arr = np.where(yw > 0.0, 1.0 / np.sqrt(yw), np.sqrt(np.maximum(y_arr, 1.0)))
+        except Exception:
+            esd_arr = np.sqrt(np.maximum(y_arr, 1.0))
+
+        rad_info = self.get_radiation_info()
+        radiation = RadiationMetadata(
+            lambda1=rad_info.get("lambda1"),
+            lambda2=rad_info.get("lambda2"),
+            lambdam=None,
+            ratio=rad_info.get("ratio"),
+        )
+        raw_hist_name = str(getattr(self.hist, "name", "") or "PWDR spectrum")
+        clean_name = re.sub(r"^PWDR\s+", "", raw_hist_name).strip()
+        inferred_name = re.sub(r"\.(xye|xy|txt|raw|gsas|gsa)$", "", clean_name, flags=re.IGNORECASE)
+        sample_label = (sample_name_hint or inferred_name or self.session_name).strip()
+
+        return DiffractionData(
+            source_path=self.gpx_path,
+            source_format="gpx",
+            encoding="binary",
+            two_theta=x_arr,
+            intensity=y_arr,
+            esd=esd_arr,
+            sample_name=sample_label,
+            radiation=radiation,
+            converted_path=self.gpx_path,
+        )
+
+    def load_gpx(
+        self,
+        gpx_path: Path,
+        copy_into_session: bool = True,
+    ) -> Optional[RefinementResult]:
+        """Загружает существующий проект GSAS-II .gpx с диска и восстанавливает состояние сессии."""
+        src = Path(gpx_path)
+        if not src.exists() or src.stat().st_size == 0:
+            raise FileNotFoundError(f"Файл проекта .gpx не найден или пуст: {src}")
+
+        self.session_dir.mkdir(parents=True, exist_ok=True)
+        self.history_dir.mkdir(parents=True, exist_ok=True)
+        self.history_meta_path = self.history_dir / "history_meta.json"
+
+        src_resolved = src.resolve()
+        dst_resolved = self.gpx_path.resolve()
+        if src_resolved != dst_resolved:
+            if copy_into_session:
+                for old_bak in self.history_dir.glob("*.gpx"):
+                    old_bak.unlink(missing_ok=True)
+                if self.history_meta_path.exists():
+                    self.history_meta_path.unlink(missing_ok=True)
+                shutil.copy2(src, self.gpx_path)
+            else:
+                self.gpx_path = src
+
+        self.gpx = self._g2sc.G2Project(gpxfile=str(self.gpx_path))
+        hists = self.gpx.histograms()
+        if not hists:
+            raise EngineError(f"В файле проекта {src.name} отсутствуют порошковые гистограммы.")
+        self.hist = hists[0]
+        ctrl = self._get_controls_data()
+
+        self._damping = float(ctrl.get("damping", max(0.0, 1.0 - float(ctrl.get("shift factor", 1.0)))))
+        if not (0.0 <= self._damping <= 0.9):
+            self._damping = 0.0
+
+        any_lebail = any(
+            p.data.get("Histograms", {}).get(self.hist.name, {}).get("LeBail", False)
+            for p in self.gpx.phases()
+        )
+        self._mode = "lebail" if any_lebail else "rietveld"
+
+        scale_hist_flag = bool(self.hist.SampleParameters.get("Scale", [1.0, True])[1])
+        scale_hap_flag = any(
+            bool(p.data.get("Histograms", {}).get(self.hist.name, {}).get("Scale", [1.0, False])[1])
+            for p in self.gpx.phases()
+        )
+        self._refine_scale = bool(scale_hist_flag or scale_hap_flag)
+
+        sample_hint: Optional[str] = None
+        records: list[CheckpointRecord] = []
+        seen_ids: set[int] = set()
+
+        if self.history_meta_path.exists():
+            try:
+                meta = json.loads(self.history_meta_path.read_text(encoding="utf-8"))
+                sample_hint = meta.get("sample_name") or None
+                for raw_rec in meta.get("records", []):
+                    sid = int(raw_rec["step_id"])
+                    bak_name = str(raw_rec.get("backup_file", f"step_{sid:03d}.gpx"))
+                    bak_path = self.history_dir / bak_name
+                    if bak_path.exists() and bak_path.stat().st_size > 0:
+                        records.append(
+                            CheckpointRecord(
+                                step_id=sid,
+                                description=str(raw_rec.get("description", f"Шаг {sid}")),
+                                gpx_backup_path=bak_path,
+                                timestamp=str(raw_rec.get("timestamp", "")),
+                                rwp=raw_rec.get("rwp"),
+                                gof=raw_rec.get("gof"),
+                                varied_params=list(raw_rec.get("varied_params", [])),
+                            )
+                        )
+                        seen_ids.add(sid)
+            except Exception:
+                records = []
+                seen_ids = set()
+
+        for step_file in sorted(self.history_dir.glob("step_*.gpx")):
+            if step_file.stat().st_size == 0:
+                continue
+            m = re.match(r"^step_(\d+)\.gpx$", step_file.name)
+            if not m:
+                continue
+            sid = int(m.group(1))
+            if sid in seen_ids:
+                continue
+            records.append(
+                CheckpointRecord(
+                    step_id=sid,
+                    description="Начальное состояние" if sid == 0 else f"Восстановленный шаг {sid}",
+                    gpx_backup_path=step_file,
+                    timestamp=datetime.fromtimestamp(step_file.stat().st_mtime).strftime("%Y-%m-%d %H:%M:%S"),
+                )
+            )
+            seen_ids.add(sid)
+
+        records.sort(key=lambda r: r.step_id)
+        self._history = records
+        self._step_counter = (max(r.step_id for r in records) + 1) if records else 0
+        self.diffraction_data = self._reconstruct_diffraction_data_from_hist(sample_name_hint=sample_hint)
+
+        residuals = self.hist.residuals or {}
+        rvals = self.gpx.data.get("Covariance", {}).get("data", {}).get("Rvals", {})
+        has_calc = bool(("wR" in residuals) or rvals)
+
+        if not self._history:
+            rwp_init = float(rvals.get("Rwp", residuals.get("wR"))) if has_calc and ("Rwp" in rvals or "wR" in residuals) else None
+            gof_init = float(rvals["GOF"]) if ("GOF" in rvals and rvals["GOF"] is not None) else None
+            self._record_checkpoint(
+                description="Загруженный проект .gpx",
+                rwp=rwp_init,
+                gof=gof_init,
+            )
+
+        if not has_calc:
+            return None
+
+        last_rec = self._history[-1]
+        return self.get_results(
+            step_id=last_rec.step_id,
+            description=last_rec.description,
+        )
+
+    def load_existing_session(self, session_name: Optional[str] = None) -> Optional[RefinementResult]:
+        """Открывает ранее сохраненную сессию из workspace/<session_name>/project.gpx."""
+        if session_name is not None:
+            self.session_name = _sanitize_session_name(session_name)
+            self.session_dir = self.workspace_root / self.session_name
+            self.history_dir = self.session_dir / "history"
+            self.history_meta_path = self.history_dir / "history_meta.json"
+            self.gpx_path = self.session_dir / "project.gpx"
+
+        if not self.gpx_path.exists() or self.gpx_path.stat().st_size == 0:
+            raise FileNotFoundError(f"Сохраненный проект сессии {self.session_name!r} не найден: {self.gpx_path}")
+        return self.load_gpx(self.gpx_path, copy_into_session=False)
     def set_max_cycles(self, max_cycles: int) -> None:
         """Задает максимальное число итераций Левенберга-Марквардта за один запуск."""
         self._require_project()
@@ -560,11 +763,20 @@ class RietveldSession:
         d = float(damping)
         if not (0.0 <= d <= 0.9):
             raise ValueError(f"Демпфирование должно лежать в диапазоне [0.0, 0.9], получено: {d}")
-        self._damping = d
         ctrl = self._get_controls_data()
+        target_shift = round(max(0.1, 1.0 - d), 4)
+        target_marq = round(-3.0 + 4.0 * d, 2)
+        if (
+            abs(self._damping - d) <= 1e-6
+            and "damping" in ctrl
+            and abs(float(ctrl["damping"]) - d) <= 1e-6
+            and ctrl.get("Marquardt") == target_marq
+        ):
+            return
+        self._damping = d
         ctrl["damping"] = d
-        ctrl["shift factor"] = round(max(0.1, 1.0 - d), 4)
-        ctrl["Marquardt"] = round(-3.0 + 4.0 * d, 2)
+        ctrl["shift factor"] = target_shift
+        ctrl["Marquardt"] = target_marq
 
     def get_damping(self) -> float:
         """Возвращает текущий коэффициент демпфирования МНК (0.0 .. 0.9)."""
@@ -650,6 +862,7 @@ class RietveldSession:
         """Удаляет фазу из проекта и корректно переиндексирует оставшиеся фазы."""
         self._require_project()
         _ = self._get_phase(phase_name)  # проверяем существование
+        self.clear_phase_uiso_constraints(phase_name)
 
         phases_dict = self.gpx.data.get("Phases", {})
         if phase_name in phases_dict:
@@ -671,6 +884,9 @@ class RietveldSession:
     def set_phase_active(self, phase_name: str, active: bool) -> None:
         """Включает или временно отключает участие фазы в расчете (HAP 'Use')."""
         phase = self._get_phase(phase_name)
+        cur_active = bool(phase.data.get("Histograms", {}).get(self.hist.name, {}).get("Use", True))
+        if cur_active == bool(active):
+            return
         phase.set_HAP_refinements({"Use": bool(active)}, histograms=[self.hist])
         self._enforce_scale_policy()
         self._safe_save_gpx()
@@ -748,6 +964,9 @@ class RietveldSession:
         if normalized not in ("lebail", "rietveld"):
             raise ValueError(f"Неизвестный режим уточнения: {mode!r}. Используйте 'lebail' или 'rietveld'.")
 
+        if phase_names is None and normalized == self._mode:
+            return
+
         self._mode = normalized
         is_lebail = normalized == "lebail"
         targets = (
@@ -756,6 +975,8 @@ class RietveldSession:
             else list(self.gpx.phases())
         )
         for p in targets:
+            if is_lebail:
+                self.clear_phase_uiso_constraints(p.name)
             p.set_refinements({"LeBail": is_lebail})
 
         self._enforce_scale_policy()
@@ -774,6 +995,10 @@ class RietveldSession:
         hi = float(two_theta_max)
         if lo >= hi:
             raise ValueError(f"Некорректные границы 2theta: min={lo} >= max={hi}.")
+        cur_lo = float(self.hist.Limits("lower"))
+        cur_hi = float(self.hist.Limits("upper"))
+        if abs(cur_lo - lo) <= 1e-6 and abs(cur_hi - hi) <= 1e-6:
+            return
         self.hist.Limits("lower", lo)
         self.hist.Limits("upper", hi)
 
@@ -829,6 +1054,9 @@ class RietveldSession:
         n = int(n_coeffs)
         if not (3 <= n <= 24):
             raise ValueError(f"Число коэффициентов фона должно быть в диапазоне 3..24 (получено {n}).")
+        cur_bkg = self.hist.Background[0]
+        if str(cur_bkg[0]) == bkg_type and bool(cur_bkg[1]) == bool(refine) and int(cur_bkg[2]) == n:
+            return
         self.hist.set_refinements(
             {
                 "Background": {
@@ -1075,11 +1303,76 @@ class RietveldSession:
                 pref[3] = [int(hkl[0]), int(hkl[1]), int(hkl[2])]
             pref[2] = bool(refine)
 
+    @staticmethod
+    def _ensure_atom_isotropic(atom: Any, cell: dict[str, float]) -> float:
+        """Переводит атом в изотропное описание ADP ('I'), сохраняя эквивалентный Ueq."""
+        cur_u = float(atom.data[atom.cia + 1])
+        if atom.adp_flag == "A":
+            ueq = _compute_ueq([float(v) for v in atom.ADP], cell)
+            if not math.isfinite(ueq) or ueq <= 0.0:
+                ueq = cur_u if cur_u > 0.0 else 0.025
+            atom.data[atom.cia] = "I"
+            atom.data[atom.cia + 1] = max(float(ueq), 0.002)
+        elif not math.isfinite(cur_u) or cur_u <= 0.0:
+            atom.data[atom.cia + 1] = 0.025
+        return float(atom.data[atom.cia + 1])
+
+    def clear_phase_uiso_constraints(self, phase_name: Optional[str] = None) -> int:
+        """Удаляет созданные ограничения эквивалентности Equiv для AUiso указанной фазы."""
+        self._require_project()
+        constrs_data = self.gpx.data.get("Constraints", {}).get("data", {})
+        phase_constrs = constrs_data.get("Phase")
+        if not isinstance(phase_constrs, list) or not phase_constrs:
+            return 0
+
+        if phase_name is not None:
+            target_ran_ids = {self._get_phase(phase_name).ranId}
+        else:
+            target_ran_ids = {p.ranId for p in self.gpx.phases()}
+
+        kept: list[Any] = []
+        removed = 0
+        for constr in phase_constrs:
+            is_target_auiso_equiv = False
+            if isinstance(constr, list) and len(constr) >= 4 and constr[-1] == "e":
+                terms = [t for t in constr[:-3] if isinstance(t, list) and len(t) == 2]
+                if terms and all(
+                    getattr(t[1], "name", "") == "AUiso"
+                    and getattr(t[1], "phase", None) in target_ran_ids
+                    for t in terms
+                ):
+                    is_target_auiso_equiv = True
+            if is_target_auiso_equiv:
+                removed += 1
+            else:
+                kept.append(constr)
+
+        if removed:
+            constrs_data["Phase"] = kept
+        return removed
+
+    def has_coupled_uiso_constraint(self, phase_name: str) -> bool:
+        """Проверяет, активно ли для фазы связанное ограничение Equiv на U_iso."""
+        self._require_project()
+        target_ran_id = self._get_phase(phase_name).ranId
+        phase_constrs = self.gpx.data.get("Constraints", {}).get("data", {}).get("Phase", [])
+        for constr in phase_constrs:
+            if isinstance(constr, list) and len(constr) >= 4 and constr[-1] == "e":
+                terms = [t for t in constr[:-3] if isinstance(t, list) and len(t) == 2]
+                if terms and all(
+                    getattr(t[1], "name", "") == "AUiso"
+                    and getattr(t[1], "phase", None) == target_ran_id
+                    for t in terms
+                ):
+                    return True
+        return False
+
     def get_atoms(self, phase_name: Optional[str] = None) -> list[AtomInfo]:
-        """Возвращает таблицу атомов фазы (label, element, x, y, z, frac, Uiso, Biso, флаги)."""
+        """Возвращает таблицу атомов фазы (label, element, x, y, z, frac, Uiso, Biso, ESD, флаги)."""
         phases = self._resolve_target_phases(phase_name)
         phase = phases[0]
-        return self._extract_phase_atoms(phase, {}, {})
+        _, var_sigs, _, _, _ = self._extract_covariance_dicts()
+        return self._extract_phase_atoms(phase, var_sigs, phase.get_cell())
 
     def set_atom_refinement(
         self,
@@ -1094,6 +1387,9 @@ class RietveldSession:
         atom = phase.atom(atom_label)
         if atom is None:
             raise EngineError(f"Атом {atom_label!r} не найден в фазе {phase_name!r}.")
+
+        if not refine_u and self.has_coupled_uiso_constraint(phase_name):
+            self.clear_phase_uiso_constraints(phase_name)
 
         flags = ""
         if refine_xyz:
@@ -1110,24 +1406,23 @@ class RietveldSession:
         refine_u: bool = True,
         elements: Optional[list[str]] = None,
         heavy_only: bool = False,
+        coupled: bool = False,
     ) -> int:
-        """Групповое включение/выключение флага U (аналог B_overall) для атомов фазы.
+        """Групповое включение/выключение флага U для атомов фазы.
 
-        Args:
-            phase_name: Имя фазы.
-            refine_u: Включить (True) или выключить (False) флаг U.
-            elements: Опциональный список химических символов (например ['Zn', 'Fe']).
-            heavy_only: Если True, затрагиваются только нелегкие атомы (исключая H, D, Li, Be, B, C, N, O, F).
-
-        Returns:
-            Число атомов, у которых обновлен флаг U.
+        При `coupled=True` (истинный аналог B_overall) переводит выбранные атомы в
+        изотропный режим и связывает их `AUiso` в единую переменную через `Equiv`-ограничение.
         """
         light_set = {"H", "D", "LI", "BE", "B", "C", "N", "O", "F"}
         elem_filter = {e.strip().upper() for e in elements} if elements else None
 
         phase = self._get_phase(phase_name)
-        modified = 0
-        for atom in phase.atoms():
+        cell = phase.get_cell()
+        self.clear_phase_uiso_constraints(phase_name)
+
+        atoms_list = list(phase.atoms())
+        matched_indices: list[int] = []
+        for idx, atom in enumerate(atoms_list):
             m = re.match(r"^\s*([A-Za-z]{1,2})", str(atom.type or ""))
             elem = m.group(1).upper() if m else ""
             if elem_filter is not None and elem not in elem_filter:
@@ -1135,23 +1430,71 @@ class RietveldSession:
             if heavy_only and elem in light_set:
                 continue
 
+            if refine_u:
+                self._ensure_atom_isotropic(atom, cell)
+
             cur_flags = str(atom.refinement_flags or "").upper()
             has_x = "X" in cur_flags
             has_f = "F" in cur_flags
             new_flags = ("X" if has_x else "") + ("U" if refine_u else "") + ("F" if has_f else "")
             atom.refinement_flags = new_flags if new_flags else " "
-            modified += 1
-        return modified
+            matched_indices.append(idx)
+
+        if refine_u and coupled and len(matched_indices) >= 2:
+            u_vals = [float(atoms_list[i].data[atoms_list[i].cia + 1]) for i in matched_indices]
+            u_mean = max(float(np.mean(u_vals)), 0.005)
+            for idx in matched_indices:
+                atoms_list[idx].data[atoms_list[idx].cia + 1] = u_mean
+
+            self._safe_save_gpx()
+            varnames = [f"{int(phase.id)}::AUiso:{idx}" for idx in matched_indices]
+            self.gpx.add_EquivConstr(varnames)
+            self._safe_save_gpx()
+
+        return len(matched_indices)
 
     def clear_all_atom_refinements(self, phase_name: str) -> None:
-        """Снимает все флаги уточнения (X, U, F) со всех атомов выбранной фазы."""
+        """Снимает все флаги уточнения (X, U, F) и связанные U_iso ограничения выбранной фазы."""
         phase = self._get_phase(phase_name)
+        self.clear_phase_uiso_constraints(phase_name)
         for atom in phase.atoms():
             atom.refinement_flags = " "
 
     # ------------------------------------------------------------------
     # История и откат (Undo / Checkpoints)
     # ------------------------------------------------------------------
+    def _save_history_meta(self) -> None:
+        """Сохраняет метаданные истории шагов в history/history_meta.json для восстановления сессии."""
+        sample_name = (
+            self.diffraction_data.sample_name
+            if self.diffraction_data is not None
+            else None
+        )
+        payload = {
+            "session_name": self.session_name,
+            "step_counter": int(self._step_counter),
+            "mode": self._mode,
+            "damping": float(self._damping),
+            "refine_scale": bool(self._refine_scale),
+            "sample_name": sample_name,
+            "records": [
+                {
+                    "step_id": int(rec.step_id),
+                    "description": rec.description,
+                    "backup_file": rec.gpx_backup_path.name,
+                    "timestamp": rec.timestamp,
+                    "rwp": float(rec.rwp) if rec.rwp is not None else None,
+                    "gof": float(rec.gof) if rec.gof is not None else None,
+                    "varied_params": list(rec.varied_params),
+                }
+                for rec in self._history
+            ],
+        }
+        self.history_meta_path.write_text(
+            json.dumps(payload, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+
     def _record_checkpoint(
         self,
         description: str,
@@ -1176,6 +1519,7 @@ class RietveldSession:
         )
         self._history.append(record)
         self._step_counter += 1
+        self._save_history_meta()
         return record
 
     def get_history(self) -> list[CheckpointRecord]:
@@ -1211,6 +1555,7 @@ class RietveldSession:
                     rec.gpx_backup_path.unlink(missing_ok=True)
         self._history = kept
         self._step_counter = step_id + 1
+        self._save_history_meta()
 
         return self.get_results(
             step_id=target.step_id,
@@ -1459,6 +1804,17 @@ class RietveldSession:
                 u_iso = _compute_ueq(u_aniso, cell)
 
             pfx = f"{p_id}::"
+            u_iso_esd = var_sigs.get(f"{pfx}AUiso:{atom_idx}", var_sigs.get(f"{pfx}A{atom_idx}:Uiso"))
+            if u_iso_esd is None and adp_flag == "A":
+                diag_esds = [
+                    var_sigs.get(f"{pfx}AU11:{atom_idx}"),
+                    var_sigs.get(f"{pfx}AU22:{atom_idx}"),
+                    var_sigs.get(f"{pfx}AU33:{atom_idx}"),
+                ]
+                valid_esds = [float(v) for v in diag_esds if v is not None and math.isfinite(float(v))]
+                if len(valid_esds) == 3:
+                    u_iso_esd = math.sqrt(sum(v * v for v in valid_esds)) / 3.0
+
             atoms_out.append(
                 AtomInfo(
                     label=str(atom.label),
@@ -1473,11 +1829,11 @@ class RietveldSession:
                     u_aniso=u_aniso,
                     mult=int(atom.mult),
                     refine_flags=str(atom.refinement_flags).strip(),
-                    x_esd=var_sigs.get(f"{pfx}A{atom_idx}:x"),
-                    y_esd=var_sigs.get(f"{pfx}A{atom_idx}:y"),
-                    z_esd=var_sigs.get(f"{pfx}A{atom_idx}:z"),
-                    frac_esd=var_sigs.get(f"{pfx}A{atom_idx}:frac"),
-                    u_iso_esd=var_sigs.get(f"{pfx}A{atom_idx}:Uiso"),
+                    x_esd=var_sigs.get(f"{pfx}dAx:{atom_idx}", var_sigs.get(f"{pfx}A{atom_idx}:x")),
+                    y_esd=var_sigs.get(f"{pfx}dAy:{atom_idx}", var_sigs.get(f"{pfx}A{atom_idx}:y")),
+                    z_esd=var_sigs.get(f"{pfx}dAz:{atom_idx}", var_sigs.get(f"{pfx}A{atom_idx}:z")),
+                    frac_esd=var_sigs.get(f"{pfx}Afrac:{atom_idx}", var_sigs.get(f"{pfx}A{atom_idx}:frac")),
+                    u_iso_esd=u_iso_esd,
                 )
             )
         return atoms_out
@@ -1580,6 +1936,19 @@ class RietveldSession:
         chi2 = (float(gof) ** 2) if gof is not None else None
         chisq_total = rvals.get("chisq")
 
+        max_shift_esd: Optional[float] = None
+        last_shifts = rvals.get("lastShifts") or {}
+        shift_ratios: list[float] = []
+        if isinstance(last_shifts, dict) and var_sigs:
+            for v_name, sh_val in last_shifts.items():
+                sig_val = var_sigs.get(v_name)
+                if sig_val is not None and sig_val > 0.0 and math.isfinite(float(sh_val)):
+                    shift_ratios.append(abs(float(sh_val)) / float(sig_val))
+        if "Max shft/sig" in rvals and rvals["Max shft/sig"] is not None:
+            shift_ratios.append(abs(float(rvals["Max shft/sig"])))
+        if shift_ratios:
+            max_shift_esd = float(max(shift_ratios))
+
         metrics = FitMetrics(
             rwp=float(rwp) if rwp is not None else None,
             rp=float(rp) if rp is not None else None,
@@ -1590,7 +1959,7 @@ class RietveldSession:
             n_obs=int(rvals.get("Nobs", two_theta.size)),
             n_vars=int(rvals.get("Nvars", len(vary_list))),
             converged=bool(rvals.get("converged", False)),
-            max_shift_esd=float(rvals["Max shft/sig"]) if "Max shft/sig" in rvals else None,
+            max_shift_esd=max_shift_esd,
         )
 
         h_id = self.hist.id
@@ -1704,6 +2073,10 @@ class RietveldSession:
             )
 
             wt_val, wt_esd = wt_map.get(p.name, (None, None))
+            raw_rf = residuals.get(f"{phfx}Rf")
+            raw_rf2 = residuals.get(f"{phfx}Rf^2")
+            rf_val = float(raw_rf) if (raw_rf is not None and math.isfinite(float(raw_rf))) else None
+            rf2_val = float(raw_rf2) if (raw_rf2 is not None and math.isfinite(float(raw_rf2))) else None
             atoms = self._extract_phase_atoms(p, var_sigs, cell_vals)
             reflections = self._extract_phase_reflections(p.name, limits) if active else []
 
@@ -1723,6 +2096,8 @@ class RietveldSession:
                 march_dollase_hkl=(int(md_hkl_raw[0]), int(md_hkl_raw[1]), int(md_hkl_raw[2])),
                 atoms=atoms,
                 reflections=reflections,
+                rf=rf_val,
+                rf2=rf2_val,
             )
 
         high_corrs = self._extract_high_correlations(vary_list, cov_matrix, threshold=correlation_threshold)

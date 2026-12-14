@@ -54,7 +54,7 @@ def _print_table(headers: list[str], rows: list[list[str]]) -> None:
     print(sep)
 
 
-def test_all_samples_stress() -> tuple[RietveldSession, RefinementResult]:
+def _check_all_samples_stress() -> tuple[RietveldSession, RefinementResult]:
     print("\n[1] Стресс-тест всех .txt образцов из data/samples/ (Фон+Scale -> Ячейка+Zero -> Size):")
     txt_files = sorted(DEFAULT_SAMPLES_DIR.glob("*.txt"))
     assert len(txt_files) >= 3, f"Ожидалось >= 3 файлов .txt в {DEFAULT_SAMPLES_DIR}, найдено {len(txt_files)}"
@@ -142,7 +142,7 @@ def test_all_samples_stress() -> tuple[RietveldSession, RefinementResult]:
     return zif8_31_pair
 
 
-def test_bare_gsas_equivalence(sess: RietveldSession, wrapped_res: RefinementResult) -> None:
+def _check_bare_gsas_equivalence(sess: RietveldSession, wrapped_res: RefinementResult) -> None:
     print("\n[2] Тест математической эквивалентности .gpx в «голом» GSASIIscriptable:")
     equiv_dir = DEFAULT_WORKSPACE_DIR / "stage6_equiv"
     equiv_dir.mkdir(parents=True, exist_ok=True)
@@ -172,7 +172,7 @@ def test_bare_gsas_equivalence(sess: RietveldSession, wrapped_res: RefinementRes
     print("  OK | Полная математическая эквивалентность .gpx подтверждена.")
 
 
-def test_gsas_pbso4_reference() -> None:
+def _check_gsas_pbso4_reference() -> None:
     print("\n[3] Проверка контрольного эталона GSAS-II (PbSO4):")
     testinp_dir = Path(sys.prefix) / "GSAS-II" / "tests" / "testinp"
     raw_file = testinp_dir / "PBSO4.XRA"
@@ -237,9 +237,9 @@ def test_stage6_validation() -> None:
     print("RIETVELDPILOT — ФИНАЛЬНАЯ НАУЧНАЯ ВАЛИДАЦИЯ ЭТАПА 6")
     print("=" * 88)
 
-    sess_31, res_31 = test_all_samples_stress()
-    test_bare_gsas_equivalence(sess_31, res_31)
-    test_gsas_pbso4_reference()
+    sess_31, res_31 = _check_all_samples_stress()
+    _check_bare_gsas_equivalence(sess_31, res_31)
+    _check_gsas_pbso4_reference()
 
     print("\n" + "=" * 88)
     print("ВСЕ ПРОВЕРКИ ЭТАПА 6 ПРОЙДЕНЫ УСПЕШНО (0 ОШИБОК)")
