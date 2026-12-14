@@ -7,11 +7,13 @@ cd /d "%APP_DIR%"
 
 set "ENV_DIR="
 set "ENV_MODE="
+set "IS_PORTABLE=0"
 
 REM 1. Приоритет: локальная портативная среда .\env\ (после conda-pack)
 if exist "%APP_DIR%env\python.exe" (
     set "ENV_DIR=%APP_DIR%env"
     set "ENV_MODE=локальная портативная среда (.\env)"
+    set "IS_PORTABLE=1"
     goto :env_ready
 )
 
@@ -66,14 +68,45 @@ pause
 exit /b 1
 
 :env_ready
-if exist "%ENV_DIR%\_conda-unpack.exe" (
-    "%ENV_DIR%\_conda-unpack.exe" >nul 2>&1
-) else if exist "%ENV_DIR%\Scripts\conda-unpack.exe" (
-    "%ENV_DIR%\Scripts\conda-unpack.exe" >nul 2>&1
+if "%IS_PORTABLE%"=="1" (
+    set "PATH=%~dp0env;%~dp0env\Library\bin;%~dp0env\Scripts;%PATH%"
+    set "CONDA_PREFIX=%~dp0env"
+    set "PYTHONNOUSERSITE=1"
+    set "PYTHONPATH="
+) else (
+    set "PATH=%ENV_DIR%;%ENV_DIR%\Library\bin;%ENV_DIR%\Scripts;%PATH%"
 )
-
-set "PATH=%ENV_DIR%\Library\bin;%ENV_DIR%\Scripts;%ENV_DIR%;%PATH%"
 set "PYTHONIOENCODING=utf-8"
+
+if "%IS_PORTABLE%"=="1" (
+    if not exist "%ENV_DIR%\.unpacked" (
+        if exist "%ENV_DIR%\Scripts\conda-unpack.exe" (
+            echo.
+            echo [RietveldPilot] Первичная настройка портативной среды ^(15-30 сек^)...
+            "%ENV_DIR%\Scripts\conda-unpack.exe"
+            if errorlevel 1 (
+                echo.
+                echo [ОШИБКА] Не удалось выполнить conda-unpack.exe.
+                echo Убедитесь, что путь к папке не содержит русских букв и пробелов.
+                pause
+                exit /b 1
+            )
+            >"%ENV_DIR%\.unpacked" echo unpacked
+        ) else if exist "%ENV_DIR%\_conda-unpack.exe" (
+            echo.
+            echo [RietveldPilot] Первичная настройка портативной среды ^(15-30 сек^)...
+            "%ENV_DIR%\_conda-unpack.exe"
+            if errorlevel 1 (
+                echo.
+                echo [ОШИБКА] Не удалось выполнить _conda-unpack.exe.
+                echo Убедитесь, что путь к папке не содержит русских букв и пробелов.
+                pause
+                exit /b 1
+            )
+            >"%ENV_DIR%\.unpacked" echo unpacked
+        )
+    )
+)
 
 echo.
 echo ============================================================================
