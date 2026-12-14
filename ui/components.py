@@ -18,7 +18,7 @@ from core.dron_parser import DiffractionData
 from core.exporter import build_summary_rows, format_val_esd
 from core.glossary import GLOSSARY, GlossaryEntry, get_glossary_entry
 from core.gsas_engine import RefinementResult, RietveldSession
-from ui.styles import get_severity_palette, severity_badge_html
+from ui.styles import get_status_meta, severity_badge_html
 
 
 def _render_glossary_card_body(entry: GlossaryEntry) -> None:
@@ -49,17 +49,24 @@ def render_label_with_help(text: str, glossary_key: str) -> None:
 
 def _render_kpi_card(
     label: str,
+    badge_html: str,
     value_html: str,
-    sub_html: str,
+    sub_main: str,
+    sub_muted: str = "",
 ) -> None:
+    muted_block = f'<div class="rp-kpi-sub-muted">{sub_muted}</div>' if sub_muted else ""
     st.markdown(
         f"""
         <div class="rp-kpi-card">
-            <div>
+            <div class="rp-kpi-top">
                 <div class="rp-kpi-label">{html.escape(label)}</div>
-                <div class="rp-kpi-value">{value_html}</div>
+                <div>{badge_html}</div>
             </div>
-            <div class="rp-kpi-sub">{sub_html}</div>
+            <div class="rp-kpi-value">{value_html}</div>
+            <div>
+                <div class="rp-kpi-sub-main">{sub_main}</div>
+                {muted_block}
+            </div>
         </div>
         """,
         unsafe_allow_html=True,
@@ -74,34 +81,56 @@ def render_kpi_row(
     phase_names: Optional[list[str]] = None,
     theme: str = "dark",
 ) -> None:
-    """Рендерит верхний ряд из 4 KPI-карточек в стиле shadcn Dashboard."""
+    """Рендерит верхний ряд из 4 KPI-карточек в эталонной композиции shadcn Dashboard."""
     c1, c2, c3, c4 = st.columns(4, gap="medium")
 
     if current is None:
         n_pts = f"{data.num_points}" if data is not None else "—"
         range_str = (
-            f"{data.two_theta_min:.2f}° – {data.two_theta_max:.2f}°"
+            f"2θ: {data.two_theta_min:.2f}° – {data.two_theta_max:.2f}°"
             if data is not None
-            else "Загрузите спектр"
+            else "Загрузите дифрактограмму"
         )
         n_ph = len(phase_names) if phase_names is not None else 0
         ph_str = ", ".join(phase_names) if phase_names else "фазы не добавлены"
         with c1:
-            _render_kpi_card("R_wp", "—", "Ожидает запуска")
+            _render_kpi_card(
+                "R_wp (профильный)",
+                severity_badge_html("NEUTRAL", "Ожидание", theme=theme),
+                "—",
+                "Запустите шаг уточнения",
+                "Профильный фактор невязки",
+            )
         with c2:
-            _render_kpi_card("GOF / χ²", "—", f"Точек: {n_pts} | {range_str}")
+            _render_kpi_card(
+                "GOF / χ²",
+                severity_badge_html("NEUTRAL", f"{n_pts} точек" if data else "Нет данных", theme=theme),
+                "—",
+                html.escape(range_str),
+                "Статистическая оценка согласия",
+            )
         with c3:
-            _render_kpi_card("Фазы в проекте", f"{n_ph}", html.escape(ph_str))
+            _render_kpi_card(
+                "Фазы в проекте",
+                severity_badge_html("INFO" if n_ph else "NEUTRAL", f"{n_ph} акт.", theme=theme),
+                f"{n_ph}",
+                html.escape(ph_str),
+                "Кристаллические модели .cif",
+            )
         with c4:
-            badge = severity_badge_html("INFO", "Готово к старту" if data else "Нет данных", theme=theme)
-            _render_kpi_card("Научный критик", badge, "Выберите параметры в сайдбаре")
+            _render_kpi_card(
+                "Научный критик",
+                severity_badge_html("OK" if data else "NEUTRAL", "Готово" if data else "Нет данных", theme=theme),
+                "Готов" if data else "—",
+                "Выберите параметры в сайдбаре",
+                "Физический аудит шага",
+            )
         return
 
     m = current.metrics
     # 1. Карточка R_wp
     with c1:
         rwp_str = f"{m.rwp:.2f}%" if m.rwp is not None else "—"
-        delta_html = ""
         if (
             previous is not None
             and m.rwp is not None
@@ -109,13 +138,21 @@ def render_kpi_row(
         ):
             diff = m.rwp - previous.metrics.rwp
             if diff <= -0.005:
-                delta_html = f'<span class="rp-delta-good">▼ {abs(diff):.2f}%</span> · '
+                rwp_badge = severity_badge_html("OK", f"↓ {diff:+.2f}%", theme=theme)
             elif diff >= 0.005:
-                delta_html = f'<span class="rp-delta-bad">▲ +{diff:.2f}%</span> · '
+                rwp_badge = severity_badge_html("ERROR", f"↑ {diff:+.2f}%", theme=theme)
             else:
-                delta_html = "<span>● ±0.00%</span> · "
+                rwp_badge = severity_badge_html("NEUTRAL", "±0.00%", theme=theme)
+        else:
+            rwp_badge = severity_badge_html("NEUTRAL", "Базовый шаг", theme=theme)
         rp_str = f"R_p = {m.rp:.2f}%" if m.rp is not None else "R_p = —"
-        _render_kpi_card("R_wp (профильный)", rwp_str, f"{delta_html}{rp_str}")
+        _render_kpi_card(
+            "R_wp (профильный)",
+            rwp_badge,
+            rwp_str,
+            rp_str,
+            f"Шаг #{current.step_id} · {current.mode.upper()}",
+        )
 
     # 2. Карточка GOF / chi2
     with c2:
@@ -124,15 +161,23 @@ def render_kpi_row(
         rexp_str = f"R_exp = {m.rexp:.2f}%" if m.rexp is not None else "R_exp = —"
         _render_kpi_card(
             "GOF / χ²",
-            f"{gof_str} <span style='font-size:0.9rem;color:var(--rp-muted);'>({chi2_str})</span>",
-            f"{rexp_str} · N_vars={m.n_vars}",
+            severity_badge_html("NEUTRAL", chi2_str, theme=theme),
+            gof_str,
+            rexp_str,
+            f"Параметров (N_vars): {m.n_vars}",
         )
 
     # 3. Карточка Параметры / Фазы
     with c3:
         active_phases = [ph for ph in current.phases.values() if ph.active]
         if not active_phases:
-            _render_kpi_card("Параметры / Фазы", "0 фаз", "Включите хотя бы одну фазу")
+            _render_kpi_card(
+                "Параметры / Фазы",
+                severity_badge_html("WARNING", "0 фаз", theme=theme),
+                "0",
+                "Включите хотя бы одну фазу",
+                "Шаг 2: Фазы и ячейка",
+            )
         elif len(active_phases) == 1:
             ph = active_phases[0]
             a_esd = ph.cell.a.esd if (ph.cell.a.refined and ph.cell.a.esd) else None
@@ -142,8 +187,10 @@ def render_kpi_row(
             size_fmt = format_val_esd(size_nm, size_esd_nm, fixed_suffix=not ph.size.refined, fixed_decimals=1)
             _render_kpi_card(
                 f"Ячейка a ({ph.name})",
+                severity_badge_html("NEUTRAL", ph.space_group, theme=theme),
                 f"{html.escape(a_fmt)} Å",
-                f"ОКР = {html.escape(size_fmt)} нм · Zero={current.zero.value:+.3f}°",
+                f"ОКР = {html.escape(size_fmt)} нм",
+                f"Zero = {current.zero.value:+.3f}°",
             )
         else:
             qpa_parts = []
@@ -151,8 +198,14 @@ def render_kpi_row(
                 if ph.weight_fraction_pct is not None:
                     qpa_parts.append(f"{ph.name}: {ph.weight_fraction_pct:.1f}%")
             main_qpa = html.escape(" / ".join(qpa_parts[:2])) if qpa_parts else f"{len(active_phases)} фаз"
-            sub_qpa = html.escape(" · ".join(qpa_parts[2:])) if len(qpa_parts) > 2 else f"Активных фаз: {len(active_phases)}"
-            _render_kpi_card("Фазовый состав (QPA)", main_qpa, sub_qpa)
+            sub_qpa = html.escape(" · ".join(qpa_parts[2:])) if len(qpa_parts) > 2 else "Количественный фазовый анализ"
+            _render_kpi_card(
+                "Фазовый состав (QPA)",
+                severity_badge_html("NEUTRAL", f"{len(active_phases)} фаз", theme=theme),
+                main_qpa,
+                sub_qpa,
+                f"Zero = {current.zero.value:+.3f}°",
+            )
 
     # 4. Карточка Научный критик
     with c4:
@@ -161,30 +214,39 @@ def render_kpi_row(
         n_info = sum(1 for i in issues if i.severity == DiagnosticSeverity.INFO)
 
         if n_err > 0:
-            badge = severity_badge_html("ERROR", f"Ошибок: {n_err}", theme=theme)
-            sub = f"Предупреждений: {n_warn} · Рекомендуется откат"
+            badge = severity_badge_html("ERROR", f"{n_err} ошиб.", theme=theme)
+            val = f"{n_err} ошиб."
+            sub_main = f"Предупреждений: {n_warn} · Подсказок: {n_info}"
+            sub_muted = "Рекомендуется откат шага"
         elif n_warn > 0:
-            badge = severity_badge_html("WARNING", f"Предупреждений: {n_warn}", theme=theme)
-            sub = f"Подсказок: {n_info} · Проверьте вкладку Критика"
+            badge = severity_badge_html("WARNING", f"{n_warn} пред.", theme=theme)
+            val = f"{n_warn} пред."
+            sub_main = f"Подсказок: {n_info} · Ошибок: 0"
+            sub_muted = "Проверьте вкладку Критика"
         elif n_info > 0:
-            badge = severity_badge_html("INFO", f"Подсказок: {n_info}", theme=theme)
-            sub = "Критических ошибок не найдено"
+            badge = severity_badge_html("INFO", f"{n_info} подск.", theme=theme)
+            val = "Норма"
+            sub_main = f"Подсказок: {n_info}"
+            sub_muted = "Критических отклонений нет"
         else:
-            badge = severity_badge_html("OK", "Шаг чистый", theme=theme)
-            sub = "Физических аномалий нет"
-        _render_kpi_card("Научный критик", badge, sub)
+            badge = severity_badge_html("OK", "Чисто", theme=theme)
+            val = "Чисто"
+            sub_main = "0 ошибок · 0 предупреждений"
+            sub_muted = "Физических аномалий нет"
+        _render_kpi_card("Научный критик", badge, val, sub_main, sub_muted)
 
 
 def render_diagnostic_card(issue: DiagnosticIssue, theme: str = "dark") -> None:
-    """Отображает одну карточку диагностического сообщения."""
+    """Отображает минималистичную карточку диагностического сообщения со статус-точкой."""
     sev = issue.severity.value
-    pal = get_severity_palette(sev, theme=theme)
-    badge = severity_badge_html(sev, pal["label"], theme=theme)
+    meta = get_status_meta(sev)
+    badge = severity_badge_html(sev, meta["label"], theme=theme)
     st.markdown(
         f"""
-        <div class="rp-diag-card" style="background:{pal['bg']};border-color:{pal['border']};">
-            <div class="rp-diag-title" style="color:{pal['text']};">
-                {badge}&nbsp;&nbsp;{html.escape(issue.title)}
+        <div class="rp-diag-card">
+            <div class="rp-diag-header">
+                {badge}
+                <span class="rp-diag-title-text">{html.escape(issue.title)}</span>
             </div>
             <div class="rp-diag-body">{html.escape(issue.explanation)}</div>
             <div class="rp-diag-rec"><b>Рекомендация:</b> {html.escape(issue.recommendation)}</div>

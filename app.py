@@ -56,7 +56,7 @@ from ui.components import (
     render_results_and_phases_tab,
 )
 from ui.plots import SCALE_LABELS, build_diffraction_figure, build_raw_diffraction_figure
-from ui.styles import ACCENT_PRESETS, THEME_LABELS, inject_custom_css, severity_badge_html
+from ui.styles import THEME_LABELS, brand_logo_svg, inject_custom_css, severity_badge_html
 
 WIZARD_STEPS: tuple[str, ...] = (
     "1. Данные и фон",
@@ -87,8 +87,6 @@ def _clamp_int(value: int, lo: int, hi: int) -> int:
 def _init_state() -> None:
     if "rp_theme" not in st.session_state:
         st.session_state["rp_theme"] = "dark"
-    if "rp_accent" not in st.session_state:
-        st.session_state["rp_accent"] = "cobalt"
     if "rp_session_name" not in st.session_state:
         st.session_state["rp_session_name"] = "ui_session"
     if "rp_session" not in st.session_state:
@@ -225,28 +223,22 @@ def _render_sidebar(sess: RietveldSession) -> None:
     v = st.session_state["rp_state_version"]
 
     with st.sidebar:
-        st.markdown("### 🔬 RietveldPilot")
-        st.caption("Полнопрофильное уточнение PXRD (GSAS-II)")
+        st.markdown(
+            f"""
+            <div class="rp-sidebar-brand">
+                {brand_logo_svg(18)}
+                <div>
+                    <div class="rp-sidebar-brand-title">RietveldPilot</div>
+                    <div class="rp-sidebar-brand-sub">PXRD Уточнение · GSAS-II</div>
+                </div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
 
-        # Компактный переключатель темы (Тёмная / Светлая shadcn) и акцентного цвета
-        col_th, col_ac = st.columns(2, gap="small")
-        with col_th:
-            st.selectbox(
-                "Тема",
-                options=list(THEME_LABELS.keys()),
-                format_func=lambda k: THEME_LABELS[k],
-                key="rp_theme",
-            )
-        with col_ac:
-            st.selectbox(
-                "Акцент",
-                options=list(ACCENT_PRESETS.keys()),
-                format_func=lambda k: ACCENT_PRESETS[k]["label"],
-                key="rp_accent",
-            )
-
+        st.markdown('<div class="rp-sidebar-section">Проект</div>', unsafe_allow_html=True)
         # Управление сессией
-        with st.expander("Сессия и проект", expanded=(sess.gpx is None)):
+        with st.expander("Сессия и режим", expanded=(sess.gpx is None)):
             new_sess_name = st.text_input(
                 "Имя сессии (папка в workspace/)",
                 value=st.session_state["rp_session_name"],
@@ -275,14 +267,14 @@ def _render_sidebar(sess: RietveldSession) -> None:
             with col_mode_h:
                 render_param_help("lebail_vs_rietveld")
 
-        st.divider()
+        st.markdown('<div class="rp-sidebar-section">Мастер уточнения</div>', unsafe_allow_html=True)
         wizard_step = st.radio(
             "Шаги мастера",
             list(WIZARD_STEPS),
             key="wizard_step",
             label_visibility="collapsed",
         )
-        st.divider()
+        st.markdown('<div class="rp-sidebar-section">Параметры шага</div>', unsafe_allow_html=True)
 
         # ------------------------------------------------------------------
         # ШАГ 1: Данные, прибор и фон
@@ -873,7 +865,7 @@ def _render_sidebar(sess: RietveldSession) -> None:
         # ------------------------------------------------------------------
         # Нижняя панель запуска и отката (всегда видна в сайдбаре)
         # ------------------------------------------------------------------
-        st.divider()
+        st.markdown('<div class="rp-sidebar-section">Управление расчетом</div>', unsafe_allow_html=True)
         can_run = sess.gpx is not None and len(sess.get_phase_names(active_only=True)) > 0
         can_undo = sess.gpx is not None and len(sess.get_history()) >= 2
 
@@ -935,20 +927,18 @@ def main() -> None:
     _init_state()
 
     cur_theme: str = st.session_state["rp_theme"]
-    cur_accent: str = st.session_state["rp_accent"]
-    inject_custom_css(theme=cur_theme, accent=cur_accent)
+    inject_custom_css(theme=cur_theme)
 
     sess: RietveldSession = st.session_state["rp_session"]
     _render_sidebar(sess)
 
-    # Повторно считываем тему/акцент на случай обновления в текущем кадре
     cur_theme = st.session_state["rp_theme"]
     cur_res: Optional[RefinementResult] = st.session_state.get("rp_result")
     prev_res: Optional[RefinementResult] = st.session_state.get("rp_prev_result")
     issues = st.session_state.get("rp_issues", [])
     v = st.session_state["rp_state_version"]
 
-    # Верхняя шапка рабочего пространства
+    # Верхняя шапка рабочего пространства + компактный переключатель темы (shadcn popover)
     sample_label = (
         sess.diffraction_data.sample_name or sess.diffraction_data.source_path.name
         if sess.diffraction_data is not None
@@ -957,28 +947,40 @@ def main() -> None:
     mode_badge = (
         severity_badge_html("INFO", "Le Bail" if sess.mode == "lebail" else "Полный Ритвельд", theme=cur_theme)
         if sess.gpx is not None
-        else severity_badge_html("INFO", "Ожидание данных", theme=cur_theme)
+        else severity_badge_html("NEUTRAL", "Ожидание данных", theme=cur_theme)
     )
     step_pill = (
         f'<span class="rp-pill-neutral">Шаг #{cur_res.step_id}</span>'
         if cur_res is not None
         else '<span class="rp-pill-neutral">Инициализация</span>'
     )
-    st.markdown(
-        f"""
-        <div class="rp-header">
-            <div>
-                <div class="rp-brand-title">RietveldPilot <span style="font-weight:400;color:var(--rp-muted);">· {html.escape(sample_label)}</span></div>
-                <div class="rp-brand-sub">Сессия: <span class="rp-mono">{html.escape(sess.session_name)}</span> · Движок: GSASIIscriptable</div>
+
+    col_hdr, col_theme = st.columns([0.93, 0.07], vertical_alignment="center")
+    with col_hdr:
+        st.markdown(
+            f"""
+            <div class="rp-header">
+                <div>
+                    <div class="rp-brand-title">RietveldPilot <span style="font-weight:400;color:var(--rp-muted);">· {html.escape(sample_label)}</span></div>
+                    <div class="rp-brand-sub">Сессия: <span class="rp-mono">{html.escape(sess.session_name)}</span> · Движок: GSASIIscriptable</div>
+                </div>
+                <div style="display:flex;gap:8px;align-items:center;">
+                    {mode_badge}
+                    {step_pill}
+                </div>
             </div>
-            <div style="display:flex;gap:8px;align-items:center;">
-                {mode_badge}
-                {step_pill}
-            </div>
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
+            """,
+            unsafe_allow_html=True,
+        )
+    with col_theme:
+        with st.container(key="rp_theme_popover"):
+            with st.popover("◐", help="Переключить тему (Тёмная / Светлая)", width="stretch"):
+                st.radio(
+                    "Тема оформления",
+                    options=list(THEME_LABELS.keys()),
+                    format_func=lambda k: THEME_LABELS[k],
+                    key="rp_theme",
+                )
 
     # Отображение реальных ошибок GSAS-II без заглушек
     last_err = st.session_state.get("rp_last_error")
@@ -990,6 +992,7 @@ def main() -> None:
                 st.code(err_log, language="text")
 
     # Ряд 4 KPI-карточек (shadcn Dashboard)
+    st.markdown("<div style='height: 0.65rem;'></div>", unsafe_allow_html=True)
     phase_names = sess.get_phase_names(active_only=True) if sess.gpx is not None else []
     render_kpi_row(
         current=cur_res,
@@ -1000,70 +1003,88 @@ def main() -> None:
         theme=cur_theme,
     )
 
-    # Главный интерактивный график Plotly (адаптивный к теме + подсветка Excluded Regions)
+    # Главный интерактивный график Plotly в карточке Total Visitors style
     st.markdown("<div style='height: 0.75rem;'></div>", unsafe_allow_html=True)
-    if sess.diffraction_data is None:
-        st.markdown(
-            """
-            <div class="rp-card" style="text-align:center;padding:2.4rem 1.5rem;">
-                <div style="font-size:1.05rem;font-weight:600;color:var(--rp-text);margin-bottom:0.4rem;">
-                    Загрузите экспериментальную дифрактограмму в левой панели
+    with st.container(key="rp_plot_card"):
+        if sess.diffraction_data is None:
+            st.markdown(
+                """
+                <div style="text-align:center;padding:2.6rem 1.5rem;">
+                    <div style="font-size:1.02rem;font-weight:600;color:var(--rp-text);margin-bottom:0.4rem;">
+                        Загрузите экспериментальную дифрактограмму в левой панели
+                    </div>
+                    <div style="font-size:0.86rem;color:var(--rp-muted);">
+                        Поддерживаются сырые файлы <b>.txt</b> дифрактометра ДРОН-8Т, стандартные <b>.xy / .xye</b> и приборные <b>.irf / .instprm</b>.<br>
+                        Для быстрого старта нажмите <b>«⚡ Загрузить демо-образец ZIF-8 3.1»</b> на Шаге 1.
+                    </div>
                 </div>
-                <div style="font-size:0.88rem;color:var(--rp-muted);">
-                    Поддерживаются сырые файлы <b>.txt</b> дифрактометра ДРОН-8Т, стандартные <b>.xy / .xye</b> и приборные <b>.irf / .instprm</b>.<br>
-                    Для быстрого старта нажмите <b>«⚡ Загрузить демо-образец ZIF-8 3.1»</b> на Шаге 1.
-                </div>
-            </div>
-            """,
-            unsafe_allow_html=True,
-        )
-    else:
-        col_scale, col_bkg_tog, _ = st.columns([0.48, 0.25, 0.27], vertical_alignment="center")
-        with col_scale:
-            scale_choice = st.radio(
-                "Шкала интенсивности",
-                options=list(SCALE_LABELS.keys()),
-                format_func=lambda k: SCALE_LABELS[k],
-                horizontal=True,
-                key="plot_intensity_scale",
-                label_visibility="collapsed",
-            )
-        with col_bkg_tog:
-            show_bkg_line = st.checkbox("Показывать фон", value=True, key="plot_show_bkg")
-
-        live_excl = sess.get_excluded_regions() if sess.gpx is not None else []
-        if cur_res is not None:
-            fig = build_diffraction_figure(
-                result=cur_res,
-                intensity_scale=scale_choice,
-                show_background=show_bkg_line,
-                theme=cur_theme,
-                excluded_regions=live_excl,
+                """,
+                unsafe_allow_html=True,
             )
         else:
             cur_limits = (float(sess.hist.Limits("lower")), float(sess.hist.Limits("upper")))
-            fig = build_raw_diffraction_figure(
-                data=sess.diffraction_data,
-                limits=cur_limits,
-                intensity_scale=scale_choice,
-                theme=cur_theme,
-                excluded_regions=live_excl,
+            c_title, c_seg, c_bkg = st.columns([0.52, 0.36, 0.12], vertical_alignment="center")
+            with c_title:
+                st.markdown(
+                    f"""
+                    <div class="rp-card-title">Дифрактограмма и разностная кривая</div>
+                    <div class="rp-card-subtitle">Диапазон 2θ: {cur_limits[0]:.2f}° – {cur_limits[1]:.2f}° · {sess.diffraction_data.num_points} точек</div>
+                    """,
+                    unsafe_allow_html=True,
+                )
+            with c_seg:
+                scale_choice = (
+                    st.segmented_control(
+                        "Шкала интенсивности",
+                        options=list(SCALE_LABELS.keys()),
+                        default="linear",
+                        required=True,
+                        format_func=lambda k: SCALE_LABELS[k],
+                        key="plot_intensity_scale",
+                        label_visibility="collapsed",
+                    )
+                    or "linear"
+                )
+            with c_bkg:
+                show_bkg_line = st.checkbox("Фон", value=True, key="plot_show_bkg")
+
+            live_excl = sess.get_excluded_regions() if sess.gpx is not None else []
+            if cur_res is not None:
+                fig = build_diffraction_figure(
+                    result=cur_res,
+                    intensity_scale=scale_choice,
+                    show_background=show_bkg_line,
+                    theme=cur_theme,
+                    excluded_regions=live_excl,
+                )
+            else:
+                fig = build_raw_diffraction_figure(
+                    data=sess.diffraction_data,
+                    limits=cur_limits,
+                    intensity_scale=scale_choice,
+                    theme=cur_theme,
+                    excluded_regions=live_excl,
+                )
+
+            st.plotly_chart(
+                fig,
+                width="stretch",
+                theme=None,
+                config={"displaylogo": False, "scrollZoom": True},
             )
 
-        st.plotly_chart(
-            fig,
-            width="stretch",
-            theme=None,
-            config={"displaylogo": False, "scrollZoom": True},
-        )
+    # Нижние 4 вкладки рабочего пространства (Pill Tabs со счетчиками)
+    st.markdown("<div style='height: 0.75rem;'></div>", unsafe_allow_html=True)
+    n_issues = len(issues)
+    n_phases = len(phase_names)
+    n_hist = len(sess.get_history()) if sess.gpx is not None else 0
 
-    # Нижние 4 вкладки рабочего пространства
     tab_critic, tab_results, tab_atoms, tab_history = st.tabs(
         [
-            "Научный критик",
-            "Результаты и фазы",
+            f"Научный критик · {n_issues}" if n_issues > 0 else "Научный критик",
+            f"Результаты и фазы · {n_phases}" if n_phases > 0 else "Результаты и фазы",
             "Атомы (Ритвельд)",
-            "История (Undo) и Справочник",
+            f"История и Справочник · {n_hist}" if n_hist > 0 else "История и Справочник",
         ]
     )
 

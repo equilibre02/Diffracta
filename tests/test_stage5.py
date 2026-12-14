@@ -41,9 +41,9 @@ from core.gsas_engine import RietveldSession
 from ui.components import render_atoms_editor, render_diagnostics_panel, render_kpi_row, render_param_help
 from ui.plots import build_diffraction_figure, build_raw_diffraction_figure
 from ui.styles import (
-    ACCENT_PRESETS,
     SHADCN_CSS,
     THEME_LABELS,
+    brand_logo_svg,
     build_theme_css,
     inject_custom_css,
     severity_badge_html,
@@ -51,12 +51,11 @@ from ui.styles import (
 
 
 def test_theme_and_modules() -> None:
-    print("\n[1] Проверка .streamlit/config.toml (тёмная тема shadcn) и UI-модулей:")
+    print("\n[1] Проверка .streamlit/config.toml и стилей shadcn/ui Neutral Dark:")
     cfg_path = PROJECT_ROOT / ".streamlit" / "config.toml"
     assert cfg_path.exists(), f"Не найден {cfg_path}"
     cfg = tomllib.loads(cfg_path.read_text(encoding="utf-8"))
     assert cfg["theme"]["base"] == "dark"
-    assert cfg["theme"]["primaryColor"] == "#3B82F6"
     assert cfg["theme"]["backgroundColor"] == "#09090B"
     assert cfg["theme"]["secondaryBackgroundColor"] == "#111114"
     assert cfg["theme"]["textColor"] == "#FAFAFA"
@@ -65,14 +64,18 @@ def test_theme_and_modules() -> None:
     assert "http://" not in SHADCN_CSS and "https://" not in SHADCN_CSS, (
         "В CSS запрещены внешние сетевые ресурсы (CDN/Google Fonts)!"
     )
+    assert "#3B82F6" not in SHADCN_CSS, "В CSS не должно быть ярких синих акцентов/обводок (#3B82F6)!"
     assert "padding-top: 3.4rem" in SHADCN_CSS
+    for token in ("#09090B", "#0C0C0F", "#FAFAFA", "#16161A", "#27272A"):
+        assert token in SHADCN_CSS, f"Отсутствует токен Neutral Dark {token} в SHADCN_CSS"
 
     for theme_key in THEME_LABELS:
-        for accent_key in ACCENT_PRESETS:
-            css = build_theme_css(theme=theme_key, accent=accent_key)
-            assert "http://" not in css and "https://" not in css
-            assert ACCENT_PRESETS[accent_key]["main"] in css
+        css = build_theme_css(theme=theme_key)
+        assert "http://" not in css and "https://" not in css
+        assert "#3B82F6" not in css
 
+    svg = brand_logo_svg()
+    assert "<svg" in svg and "currentColor" in svg
     assert callable(inject_custom_css)
     assert callable(render_param_help)
     assert callable(render_kpi_row)
@@ -80,14 +83,14 @@ def test_theme_and_modules() -> None:
     assert callable(render_atoms_editor)
 
     badge_dark = severity_badge_html("ERROR", "Ошибка", theme="dark")
-    badge_light = severity_badge_html("ERROR", "Ошибка", theme="light")
-    assert "Ошибка" in badge_dark and "#FB7185" in badge_dark
-    assert "Ошибка" in badge_light and "#BE123C" in badge_light
-    print("  OK | Конфигурация Streamlit (dark default) и автономный CSS для 2 тем × 4 акцентов проверены.")
+    badge_ok = severity_badge_html("OK", "Чисто", theme="light")
+    assert "rp-dot" in badge_dark and "#F43F5E" in badge_dark and "Ошибка" in badge_dark
+    assert "rp-dot" in badge_ok and "#10B981" in badge_ok and "Чисто" in badge_ok
+    print("  OK | Стили Neutral Dark / Light, белая кнопка shadcn, SVG-логотип и статус-точки проверены.")
 
 
 def test_plotly_builders() -> None:
-    print("\n[2] Проверка адаптивных Plotly-графиков (dark/light + Excluded Regions):")
+    print("\n[2] Проверка адаптивных Plotly-графиков (прозрачный фон + тонкая гориз. сетка + Excluded Regions):")
     sess = RietveldSession("stage5_plotly_check", workspace_root=DEFAULT_WORKSPACE_DIR)
     data = sess.load_data(
         DEFAULT_SAMPLES_DIR / "ZIF-8 3.1.txt",
@@ -100,19 +103,24 @@ def test_plotly_builders() -> None:
         data, limits=(5.0, 75.0), intensity_scale="sqrt", theme="dark", excluded_regions=[(15.0, 17.0)]
     )
     assert len(raw_dark.data) == 1
-    assert raw_dark.layout.paper_bgcolor == "#111114"
+    assert raw_dark.layout.paper_bgcolor == "rgba(0,0,0,0)"
+    assert raw_dark.layout.plot_bgcolor == "rgba(0,0,0,0)"
+    assert raw_dark.layout.xaxis.showgrid is False
+    assert raw_dark.layout.yaxis.showgrid is True
+    assert raw_dark.layout.yaxis.gridcolor == "#1F1F23"
     assert len(raw_dark.layout.shapes) >= 1
 
     raw_light = build_raw_diffraction_figure(
         data, limits=(5.0, 75.0), intensity_scale="linear", theme="light", excluded_regions=[(15.0, 17.0)]
     )
-    assert raw_light.layout.paper_bgcolor == "#FFFFFF"
+    assert raw_light.layout.paper_bgcolor == "rgba(0,0,0,0)"
+    assert raw_light.layout.xaxis.showgrid is False
 
     sess.set_background(n_coeffs=8, refine=True)
     sess.set_scale_refinement(True)
     res = sess.run_refinement("Plotly check: Фон + Scale")
 
-    for theme_key, expected_bg in (("dark", "#111114"), ("light", "#FFFFFF")):
+    for theme_key, expected_grid in (("dark", "#1F1F23"), ("light", "#F4F4F5")):
         for scale in ("linear", "sqrt", "log"):
             fig = build_diffraction_figure(
                 res,
@@ -122,13 +130,17 @@ def test_plotly_builders() -> None:
                 excluded_regions=[(20.0, 22.0)],
             )
             assert len(fig.data) == 5, f"Ожидалось 5 трасс ({theme_key}/{scale}), получено {len(fig.data)}"
-            assert fig.layout.paper_bgcolor == expected_bg
+            assert fig.layout.paper_bgcolor == "rgba(0,0,0,0)"
+            assert fig.layout.plot_bgcolor == "rgba(0,0,0,0)"
+            assert fig.layout.xaxis.showgrid is False
+            assert fig.layout.yaxis.showgrid is True
+            assert fig.layout.yaxis.gridcolor == expected_grid
             expected_type = "log" if scale == "log" else "linear"
             assert fig.layout.yaxis.type == expected_type
             # Должны быть линии/прямоугольники: zero-line + 2 vrect для excluded_region
             assert len(fig.layout.shapes) >= 3
 
-    print("  OK | Графики Plotly (dark & light, linear/sqrt/log, hkl, разность, Excluded Regions) проверены.")
+    print("  OK | Графики Plotly (dark & light, прозрачный фон, тонкая гориз. сетка, linear/sqrt/log) проверены.")
 
 
 def test_bugfixes_and_fullprof_engine() -> None:
@@ -199,26 +211,24 @@ def test_bugfixes_and_fullprof_engine() -> None:
 
 
 def test_streamlit_apptest_flow() -> None:
-    print("\n[4] Сквозной smoke-тест интерфейса и регресс-тесты багов через AppTest:")
+    print("\n[4] Сквозной smoke-тест интерфейса и регресс-тесты через AppTest:")
     at = AppTest.from_file(str(PROJECT_ROOT / "app.py"), default_timeout=90)
     at.run()
     assert not at.exception, f"Исключение при первом запуске app.py: {at.exception}"
     assert at.session_state["rp_theme"] == "dark"
-    assert at.session_state["rp_accent"] == "cobalt"
 
-    # Переключение темы и акцента в сайдбаре
-    sb_theme = next(s for s in at.sidebar.selectbox if s.key == "rp_theme")
-    sb_theme.set_value("light").run()
+    # Убеждаемся, что из сайдбара полностью удалены selectbox выбора темы и акцента
+    sidebar_sb_keys = [s.key for s in at.sidebar.selectbox]
+    assert "rp_theme" not in sidebar_sb_keys and "rp_accent" not in sidebar_sb_keys, (
+        f"В сайдбаре не должно быть селектов темы/акцента, найдено: {sidebar_sb_keys}"
+    )
+
+    # Переключение темы через компактный popover в правом верхнем углу шапки
+    at.radio(key="rp_theme").set_value("light").run()
     assert not at.exception and at.session_state["rp_theme"] == "light"
-    sb_accent = next(s for s in at.sidebar.selectbox if s.key == "rp_accent")
-    sb_accent.set_value("emerald").run()
-    assert not at.exception and at.session_state["rp_accent"] == "emerald"
-    sb_theme = next(s for s in at.sidebar.selectbox if s.key == "rp_theme")
-    sb_theme.set_value("dark").run()
-    sb_accent = next(s for s in at.sidebar.selectbox if s.key == "rp_accent")
-    sb_accent.set_value("cobalt").run()
-    assert not at.exception
-    print("  OK | Переключение тёмной/светлой темы и акцентного цвета работает без ошибок.")
+    at.radio(key="rp_theme").set_value("dark").run()
+    assert not at.exception and at.session_state["rp_theme"] == "dark"
+    print("  OK | Тема Neutral Dark/Light переключается через компактный popover в шапке; сайдбар чист от selectbox.")
 
     # Нажимаем кнопку загрузки демо-образца ZIF-8 3.1
     btn_demo = next(b for b in at.sidebar.button if b.key == "btn_load_demo")
@@ -230,6 +240,13 @@ def test_streamlit_apptest_flow() -> None:
     assert sess.diffraction_data is not None and sess.diffraction_data.num_points == 5195
     assert sess.get_phase_names() == ["ZIF-8"]
     print(f"  OK | Демо загружено в UI: {sess.diffraction_data.sample_name} ({sess.diffraction_data.num_points} точек).")
+
+    # Проверяем сегментный переключатель шкалы интенсивности (Линейная | √I | Log) в карточке графика
+    seg = at.segmented_control(key="plot_intensity_scale")
+    for sc in ("sqrt", "log", "linear"):
+        seg.set_value(sc).run()
+        assert not at.exception and at.session_state["plot_intensity_scale"] == sc
+    print("  OK | Сегментный переключатель шкалы (Линейная | √I | Log) в карточке графика работает.")
 
     # Проверяем добавление и удаление Excluded Region на Шаге 1
     btn_add_excl = next(b for b in at.sidebar.button if b.key == "btn_add_excl")
