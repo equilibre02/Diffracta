@@ -1,0 +1,509 @@
+"""Переиспользуемые научные UI-компоненты для RietveldPilot (Streamlit + shadcn/ui)."""
+
+from __future__ import annotations
+
+import html
+from typing import Optional
+
+import pandas as pd
+import streamlit as st
+
+from core.diagnostics import (
+    DiagnosticIssue,
+    DiagnosticSeverity,
+    check_light_atom_xyz_risk,
+    humanize_gsas_param,
+)
+from core.dron_parser import DiffractionData
+from core.exporter import build_summary_rows, format_val_esd
+from core.glossary import GLOSSARY, GlossaryEntry, get_glossary_entry
+from core.gsas_engine import RefinementResult, RietveldSession
+from ui.styles import get_severity_palette, severity_badge_html
+
+
+def _render_glossary_card_body(entry: GlossaryEntry) -> None:
+    """Рендерит все 4 научных поля карточки параметра внутри popover или раскрытия."""
+    st.markdown(f"**{entry.title}**")
+    st.caption(f"Обозначение: `{entry.symbol}` · Шаг: {entry.stage}")
+    st.markdown(f"**Физический смысл:** {entry.physics}")
+    st.markdown(f"**Как увидеть на графике:** {entry.visual_cue}")
+    st.markdown(f"**Когда включать:** {entry.when_to_refine}")
+    st.markdown(f"**Риски и корреляции:** {entry.risks_and_correlations}")
+
+
+def render_param_help(glossary_key: str, label: str = "?") -> None:
+    """Показывает компактную кнопку научной справки `?` с 4 полями из core/glossary.py."""
+    entry = get_glossary_entry(glossary_key)
+    with st.popover(label, help=entry.title):
+        _render_glossary_card_body(entry)
+
+
+def render_label_with_help(text: str, glossary_key: str) -> None:
+    """Выводит заголовок секции/параметра в паре с компактной кнопкой справки `?`."""
+    col_lbl, col_help = st.columns([0.82, 0.18], vertical_alignment="center")
+    with col_lbl:
+        st.markdown(f"**{text}**")
+    with col_help:
+        render_param_help(glossary_key)
+
+
+def _render_kpi_card(
+    label: str,
+    value_html: str,
+    sub_html: str,
+) -> None:
+    st.markdown(
+        f"""
+        <div class="rp-kpi-card">
+            <div>
+                <div class="rp-kpi-label">{html.escape(label)}</div>
+                <div class="rp-kpi-value">{value_html}</div>
+            </div>
+            <div class="rp-kpi-sub">{sub_html}</div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+
+def render_kpi_row(
+    current: Optional[RefinementResult],
+    previous: Optional[RefinementResult],
+    issues: list[DiagnosticIssue],
+    data: Optional[DiffractionData] = None,
+    phase_names: Optional[list[str]] = None,
+    theme: str = "dark",
+) -> None:
+    """Рендерит верхний ряд из 4 KPI-карточек в стиле shadcn Dashboard."""
+    c1, c2, c3, c4 = st.columns(4, gap="medium")
+
+    if current is None:
+        n_pts = f"{data.num_points}" if data is not None else "—"
+        range_str = (
+            f"{data.two_theta_min:.2f}° – {data.two_theta_max:.2f}°"
+            if data is not None
+            else "Загрузите спектр"
+        )
+        n_ph = len(phase_names) if phase_names is not None else 0
+        ph_str = ", ".join(phase_names) if phase_names else "фазы не добавлены"
+        with c1:
+            _render_kpi_card("R_wp", "—", "Ожидает запуска")
+        with c2:
+            _render_kpi_card("GOF / χ²", "—", f"Точек: {n_pts} | {range_str}")
+        with c3:
+            _render_kpi_card("Фазы в проекте", f"{n_ph}", html.escape(ph_str))
+        with c4:
+            badge = severity_badge_html("INFO", "Готово к старту" if data else "Нет данных", theme=theme)
+            _render_kpi_card("Научный критик", badge, "Выберите параметры в сайдбаре")
+        return
+
+    m = current.metrics
+    # 1. Карточка R_wp
+    with c1:
+        rwp_str = f"{m.rwp:.2f}%" if m.rwp is not None else "—"
+        delta_html = ""
+        if (
+            previous is not None
+            and m.rwp is not None
+            and previous.metrics.rwp is not None
+        ):
+            diff = m.rwp - previous.metrics.rwp
+            if diff <= -0.005:
+                delta_html = f'<span class="rp-delta-good">▼ {abs(diff):.2f}%</span> · '
+            elif diff >= 0.005:
+                delta_html = f'<span class="rp-delta-bad">▲ +{diff:.2f}%</span> · '
+            else:
+                delta_html = "<span>● ±0.00%</span> · "
+        rp_str = f"R_p = {m.rp:.2f}%" if m.rp is not None else "R_p = —"
+        _render_kpi_card("R_wp (профильный)", rwp_str, f"{delta_html}{rp_str}")
+
+    # 2. Карточка GOF / chi2
+    with c2:
+        gof_str = f"{m.gof:.2f}" if m.gof is not None else "—"
+        chi2_str = f"χ² = {m.chi2:.2f}" if m.chi2 is not None else "χ² = —"
+        rexp_str = f"R_exp = {m.rexp:.2f}%" if m.rexp is not None else "R_exp = —"
+        _render_kpi_card(
+            "GOF / χ²",
+            f"{gof_str} <span style='font-size:0.9rem;color:var(--rp-muted);'>({chi2_str})</span>",
+            f"{rexp_str} · N_vars={m.n_vars}",
+        )
+
+    # 3. Карточка Параметры / Фазы
+    with c3:
+        active_phases = [ph for ph in current.phases.values() if ph.active]
+        if not active_phases:
+            _render_kpi_card("Параметры / Фазы", "0 фаз", "Включите хотя бы одну фазу")
+        elif len(active_phases) == 1:
+            ph = active_phases[0]
+            a_esd = ph.cell.a.esd if (ph.cell.a.refined and ph.cell.a.esd) else None
+            a_fmt = format_val_esd(ph.cell.a.value, a_esd, fixed_suffix=not ph.cell.a.refined)
+            size_nm = ph.size.value * 1000.0
+            size_esd_nm = ph.size.esd * 1000.0 if (ph.size.refined and ph.size.esd) else None
+            size_fmt = format_val_esd(size_nm, size_esd_nm, fixed_suffix=not ph.size.refined, fixed_decimals=1)
+            _render_kpi_card(
+                f"Ячейка a ({ph.name})",
+                f"{html.escape(a_fmt)} Å",
+                f"ОКР = {html.escape(size_fmt)} нм · Zero={current.zero.value:+.3f}°",
+            )
+        else:
+            qpa_parts = []
+            for ph in active_phases[:3]:
+                if ph.weight_fraction_pct is not None:
+                    qpa_parts.append(f"{ph.name}: {ph.weight_fraction_pct:.1f}%")
+            main_qpa = html.escape(" / ".join(qpa_parts[:2])) if qpa_parts else f"{len(active_phases)} фаз"
+            sub_qpa = html.escape(" · ".join(qpa_parts[2:])) if len(qpa_parts) > 2 else f"Активных фаз: {len(active_phases)}"
+            _render_kpi_card("Фазовый состав (QPA)", main_qpa, sub_qpa)
+
+    # 4. Карточка Научный критик
+    with c4:
+        n_err = sum(1 for i in issues if i.severity == DiagnosticSeverity.ERROR)
+        n_warn = sum(1 for i in issues if i.severity == DiagnosticSeverity.WARNING)
+        n_info = sum(1 for i in issues if i.severity == DiagnosticSeverity.INFO)
+
+        if n_err > 0:
+            badge = severity_badge_html("ERROR", f"Ошибок: {n_err}", theme=theme)
+            sub = f"Предупреждений: {n_warn} · Рекомендуется откат"
+        elif n_warn > 0:
+            badge = severity_badge_html("WARNING", f"Предупреждений: {n_warn}", theme=theme)
+            sub = f"Подсказок: {n_info} · Проверьте вкладку Критика"
+        elif n_info > 0:
+            badge = severity_badge_html("INFO", f"Подсказок: {n_info}", theme=theme)
+            sub = "Критических ошибок не найдено"
+        else:
+            badge = severity_badge_html("OK", "Шаг чистый", theme=theme)
+            sub = "Физических аномалий нет"
+        _render_kpi_card("Научный критик", badge, sub)
+
+
+def render_diagnostic_card(issue: DiagnosticIssue, theme: str = "dark") -> None:
+    """Отображает одну карточку диагностического сообщения."""
+    sev = issue.severity.value
+    pal = get_severity_palette(sev, theme=theme)
+    badge = severity_badge_html(sev, pal["label"], theme=theme)
+    st.markdown(
+        f"""
+        <div class="rp-diag-card" style="background:{pal['bg']};border-color:{pal['border']};">
+            <div class="rp-diag-title" style="color:{pal['text']};">
+                {badge}&nbsp;&nbsp;{html.escape(issue.title)}
+            </div>
+            <div class="rp-diag-body">{html.escape(issue.explanation)}</div>
+            <div class="rp-diag-rec"><b>Рекомендация:</b> {html.escape(issue.recommendation)}</div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+
+def render_diagnostics_panel(
+    issues: list[DiagnosticIssue],
+    can_rollback: bool,
+    key_prefix: str = "diag",
+    theme: str = "dark",
+) -> bool:
+    """Рендерит список карточек Критика. Возвращает True, если нажата кнопка Undo рядом с ERROR."""
+    if not issues:
+        st.info("Запустите первый шаг уточнения, чтобы получить аудит «Научного критика».")
+        return False
+
+    rollback_clicked = False
+    for idx, issue in enumerate(issues):
+        render_diagnostic_card(issue, theme=theme)
+        if issue.severity == DiagnosticSeverity.ERROR and can_rollback:
+            if st.button(
+                "↩ Откатить шаг (Undo)",
+                key=f"{key_prefix}_rollback_err_{idx}_{issue.code}",
+                type="secondary",
+            ):
+                rollback_clicked = True
+    return rollback_clicked
+
+
+def render_atoms_editor(
+    session: RietveldSession,
+    phase_name: str,
+    state_version: int,
+    theme: str = "dark",
+) -> bool:
+    """Интерактивный редактор флагов атомов фазы с групповым U_iso и предохранителем для легких элементов.
+
+    Возвращает True, если флаги атомов были изменены (индивидуально или группой).
+    """
+    atoms = session.get_atoms(phase_name)
+    if not atoms:
+        st.info(f"В фазе «{phase_name}» нет загруженных атомных позиций.")
+        return False
+
+    col_hdr, col_help1, col_help2 = st.columns([0.76, 0.12, 0.12], vertical_alignment="center")
+    with col_hdr:
+        st.markdown(f"**Атомная модель фазы `{phase_name}`** ({len(atoms)} позиций)")
+    with col_help1:
+        render_param_help("atom_xyz", label="XYZ ?")
+    with col_help2:
+        render_param_help("atom_uiso", label="Uiso ?")
+
+    # Групповое управление U_iso (аналог B_overall) и быстрая очистка флагов
+    st.caption("Групповое уточнение тепловых факторов U_iso (аналог B_overall):")
+    g1, g2, g3 = st.columns(3, gap="small")
+    if g1.button(
+        "U_iso для всех атомов",
+        key=f"btn_grp_u_all_{phase_name}_v{state_version}",
+        type="secondary",
+        width="stretch",
+    ):
+        session.set_group_uiso_refinement(phase_name, refine_u=True)
+        return True
+    if g2.button(
+        "U_iso только для тяжёлых",
+        key=f"btn_grp_u_heavy_{phase_name}_v{state_version}",
+        type="secondary",
+        width="stretch",
+    ):
+        session.set_group_uiso_refinement(phase_name, refine_u=True, heavy_only=True)
+        return True
+    if g3.button(
+        "Снять все флаги (X/U/F)",
+        key=f"btn_grp_clear_{phase_name}_v{state_version}",
+        type="secondary",
+        width="stretch",
+    ):
+        session.clear_all_atom_refinements(phase_name)
+        return True
+
+    unique_elements = sorted({a.element for a in atoms if a.element})
+    if len(unique_elements) > 1:
+        ge1, ge2, ge3 = st.columns([0.52, 0.24, 0.24], vertical_alignment="bottom")
+        selected_elems = ge1.multiselect(
+            "Групповой U_iso по элементам",
+            options=unique_elements,
+            key=f"ms_elem_u_{phase_name}_v{state_version}",
+        )
+        if ge2.button(
+            "Вкл. U_iso",
+            key=f"btn_elem_u_on_{phase_name}_v{state_version}",
+            disabled=not selected_elems,
+            width="stretch",
+        ):
+            session.set_group_uiso_refinement(phase_name, refine_u=True, elements=selected_elems)
+            return True
+        if ge3.button(
+            "Выкл. U_iso",
+            key=f"btn_elem_u_off_{phase_name}_v{state_version}",
+            disabled=not selected_elems,
+            width="stretch",
+        ):
+            session.set_group_uiso_refinement(phase_name, refine_u=False, elements=selected_elems)
+            return True
+
+    rows = []
+    for a in atoms:
+        flags = a.refine_flags.upper()
+        rows.append(
+            {
+                "Метка": a.label,
+                "Элемент": a.element,
+                "x": round(a.x, 5),
+                "y": round(a.y, 5),
+                "z": round(a.z, 5),
+                "frac": round(a.frac, 4),
+                "U_iso (Å²)": round(a.u_iso, 4),
+                "B_iso (Å²)": round(a.b_iso, 2),
+                "Тип": a.adp_type,
+                "XYZ": "X" in flags,
+                "U_iso": "U" in flags,
+                "Frac": "F" in flags,
+            }
+        )
+
+    df = pd.DataFrame(rows)
+    edited = st.data_editor(
+        df,
+        width="stretch",
+        hide_index=True,
+        disabled=["Метка", "Элемент", "x", "y", "z", "frac", "U_iso (Å²)", "B_iso (Å²)", "Тип"],
+        column_config={
+            "x": st.column_config.NumberColumn(format="%.5f"),
+            "y": st.column_config.NumberColumn(format="%.5f"),
+            "z": st.column_config.NumberColumn(format="%.5f"),
+            "frac": st.column_config.NumberColumn(format="%.4f"),
+            "U_iso (Å²)": st.column_config.NumberColumn(format="%.4f"),
+            "B_iso (Å²)": st.column_config.NumberColumn(format="%.2f"),
+            "XYZ": st.column_config.CheckboxColumn("Уточн. XYZ"),
+            "U_iso": st.column_config.CheckboxColumn("Уточн. U_iso"),
+            "Frac": st.column_config.CheckboxColumn("Уточн. Frac"),
+        },
+        key=f"atoms_editor_{phase_name}_v{state_version}",
+    )
+
+    # Предохранитель: сразу проверяем выбранные для XYZ легкие атомы (C, N, O, H...)
+    xyz_selected = edited[edited["XYZ"] == True]  # noqa: E712
+    if not xyz_selected.empty:
+        risky_input = [
+            {"label": str(r["Метка"]), "element": str(r["Элемент"])}
+            for _, r in xyz_selected.iterrows()
+        ]
+        light_warning = check_light_atom_xyz_risk(risky_input)
+        if light_warning is not None:
+            render_diagnostic_card(light_warning, theme=theme)
+
+    if st.button(
+        "Применить флаги атомов в проект",
+        key=f"btn_apply_atoms_{phase_name}_v{state_version}",
+        type="secondary",
+    ):
+        for _, row in edited.iterrows():
+            session.set_atom_refinement(
+                phase_name=phase_name,
+                atom_label=str(row["Метка"]),
+                refine_xyz=bool(row["XYZ"]),
+                refine_u=bool(row["U_iso"]),
+                refine_frac=bool(row["Frac"]),
+            )
+        st.success("Флаги уточнения атомов обновлены. Нажмите «▶ Запустить уточнение» в сайдбаре.")
+        return True
+    return False
+
+
+def render_results_and_phases_tab(
+    session: RietveldSession,
+    result: Optional[RefinementResult],
+) -> None:
+    """Рендерит таблицу параметров val(esd), QPA и матрицу сильных корреляций."""
+    if result is None:
+        st.info("После запуска уточнения здесь появятся параметры в формате IUCr `val(esd)`, QPA и корреляции.")
+        return
+
+    sample_name = (
+        session.diffraction_data.sample_name
+        if session.diffraction_data is not None
+        else None
+    )
+    radiation = (
+        session.diffraction_data.radiation
+        if session.diffraction_data is not None
+        else None
+    )
+    rows = build_summary_rows(result, sample_name=sample_name, radiation=radiation)
+    df_summary = pd.DataFrame(
+        [
+            {
+                "Раздел": r.section,
+                "Параметр": r.parameter,
+                "Значение (ESD)": r.value_str,
+                "Единицы": r.unit,
+            }
+            for r in rows
+        ]
+    )
+
+    col_left, col_right = st.columns([0.58, 0.42], gap="medium")
+    with col_left:
+        st.markdown("**Сводка параметров (стандарт IUCr `val(esd)`)**")
+        st.dataframe(df_summary, width="stretch", hide_index=True, height=420)
+
+    with col_right:
+        phase_name_map = {ph.phase_id: ph.name for ph in result.phases.values()}
+        st.markdown("**Количественный фазовый анализ (QPA)**")
+        qpa_rows = []
+        for ph in result.phases.values():
+            if not ph.active:
+                continue
+            wt_esd = (
+                ph.weight_fraction_esd_pct
+                if (ph.weight_fraction_esd_pct and ph.weight_fraction_esd_pct > 0)
+                else None
+            )
+            wt_str = (
+                format_val_esd(ph.weight_fraction_pct, wt_esd, fixed_decimals=2)
+                if ph.weight_fraction_pct is not None
+                else "—"
+            )
+            qpa_rows.append(
+                {
+                    "Фаза": ph.name,
+                    "Пр. группа": ph.space_group,
+                    "Массовая доля (wt.%)": wt_str,
+                    "Рефлексов": len(ph.reflections),
+                }
+            )
+        if qpa_rows:
+            st.dataframe(pd.DataFrame(qpa_rows), width="stretch", hide_index=True)
+
+        st.markdown("**Сильные корреляции (|r| > 0.85)**")
+        if result.high_correlations:
+            corr_rows = [
+                {
+                    "Параметр 1": humanize_gsas_param(c.var1, phase_name_map),
+                    "Параметр 2": humanize_gsas_param(c.var2, phase_name_map),
+                    "r": round(c.correlation, 3),
+                }
+                for c in result.high_correlations
+            ]
+            st.dataframe(pd.DataFrame(corr_rows), width="stretch", hide_index=True)
+        else:
+            st.success("Корреляций с |r| > 0.85 не обнаружено.")
+
+
+def render_history_and_glossary_tab(session: Optional[RietveldSession]) -> Optional[int]:
+    """Рендерит журнал чекпоинтов (Undo) и интерактивный поиск по научному справочнику.
+
+    Возвращает step_id для отката, если нажата кнопка отката к конкретному шагу.
+    """
+    col_hist, col_glos = st.columns([0.46, 0.54], gap="medium")
+    rollback_target: Optional[int] = None
+
+    with col_hist:
+        st.markdown("**История шагов (Checkpoints / Undo)**")
+        if session is None or session.gpx is None:
+            st.info("Загрузите данные, чтобы начать запись истории шагов `.gpx`.")
+        else:
+            history = session.get_history()
+            if not history:
+                st.info("История шагов пуста.")
+            else:
+                for rec in reversed(history):
+                    rwp_txt = f"{rec.rwp:.2f}%" if rec.rwp is not None else "—"
+                    gof_txt = f"{rec.gof:.2f}" if rec.gof is not None else "—"
+                    c_info, c_btn = st.columns([0.74, 0.26], vertical_alignment="center")
+                    with c_info:
+                        st.markdown(
+                            f"**Шаг {rec.step_id}:** {rec.description}  \n"
+                            f"`R_wp={rwp_txt}` · `GOF={gof_txt}` · {rec.timestamp}"
+                        )
+                    with c_btn:
+                        is_latest = rec.step_id == history[-1].step_id
+                        if st.button(
+                            "Текущий" if is_latest else "↩ Откат",
+                            key=f"hist_rollback_{rec.step_id}",
+                            disabled=is_latest,
+                            width="stretch",
+                        ):
+                            rollback_target = rec.step_id
+                    st.divider()
+
+    with col_glos:
+        st.markdown("**Научный справочник по PXRD и уточнению Ритвельда**")
+        query = st.text_input(
+            "Поиск по терминам (например: Zero, Size, Transparency, Damping, R_wp)",
+            key="glossary_search_query",
+        ).strip().lower()
+
+        stages = ["Все разделы"] + list(dict.fromkeys(e.stage for e in GLOSSARY.values()))
+        selected_stage = st.selectbox("Раздел справочника", stages, key="glossary_stage_filter")
+
+        matched = 0
+        for key, entry in GLOSSARY.items():
+            if selected_stage != "Все разделы" and entry.stage != selected_stage:
+                continue
+            haystack = " ".join(
+                [key, entry.title, entry.symbol, entry.physics, entry.visual_cue, entry.when_to_refine, entry.risks_and_correlations]
+            ).lower()
+            if query and query not in haystack:
+                continue
+            matched += 1
+            with st.expander(f"{entry.title} — `{entry.symbol}`", expanded=bool(query)):
+                _render_glossary_card_body(entry)
+
+        if matched == 0:
+            st.warning("По вашему запросу термины не найдены.")
+
+    return rollback_target

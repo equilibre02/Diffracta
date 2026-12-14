@@ -125,16 +125,27 @@ def test_glossary_completeness() -> None:
                 f"Слишком короткое или пустое поле {field_name} для ключа {key}"
             )
 
+    # Проверяем универсальность текстов (отсутствие узкой привязки к ZIF-8 / MOF)
+    for key, entry in GLOSSARY.items():
+        combined = " ".join(
+            [entry.title, entry.physics, entry.visual_cue, entry.when_to_refine, entry.risks_and_correlations]
+        )
+        assert "ZIF-8" not in combined and "MOF" not in combined, (
+            f"В карточке справочника {key!r} найдена узкая привязка к ZIF-8/MOF!"
+        )
+
     # Проверяем фильтрацию по шагам и обработку неизвестного ключа
     metrics_entries = get_glossary_by_stage("Метрики")
     assert set(metrics_entries.keys()) == {"rwp", "rp", "rexp", "gof_chi2", "esd"}
+    for new_key in ("excluded_regions", "instrument_uvwxy", "transparency", "damping"):
+        assert new_key in GLOSSARY, f"Отсутствует новая карточка справочника: {new_key}"
     try:
         get_glossary_entry("nonexistent_key")
         raise AssertionError("Ожидалось исключение KeyError для неизвестного ключа")
     except KeyError:
         pass
 
-    print(f"  OK | Все {len(REQUIRED_GLOSSARY_KEYS)} обязательных карточек присутствуют и заполнены.")
+    print(f"  OK | Все {len(REQUIRED_GLOSSARY_KEYS)} обязательных универсальных карточек присутствуют и заполнены.")
 
 
 def test_real_zif8_critic() -> None:
@@ -293,12 +304,17 @@ def test_synthetic_edge_cases() -> None:
     assert ("EXTREME_MARCH_DOLLASE", DiagnosticSeverity.WARNING) in codes_sev
     assert ("SEVERE_CORRELATION", DiagnosticSeverity.ERROR) in codes_sev
 
-    # 3.6 Проверка хелпера humanize_gsas_param
+    # 3.6 Проверка хелпера humanize_gsas_param и универсальности diagnostics.py
     assert "Параметр ячейки" in humanize_gsas_param("0::A0")
     assert "Сдвиг нуля (Zero)" == humanize_gsas_param(":0:Zero")
     assert "Размер ОКР" in humanize_gsas_param("0:0:Size;i")
     assert "Фон Чебышева" in humanize_gsas_param(":0:Back;2")
-    print("  OK | Все синтетические пороговые правила и humanize_gsas_param работают точно.")
+    assert "Прозрачность" in humanize_gsas_param(":0:Transparency")
+    diag_src = (PROJECT_ROOT / "core" / "diagnostics.py").read_text(encoding="utf-8")
+    assert "ZIF-8" not in diag_src and "MOF" not in diag_src, (
+        "В core/diagnostics.py осталась узкая привязка к ZIF-8/MOF!"
+    )
+    print("  OK | Все синтетические пороговые правила, универсальность и humanize_gsas_param работают точно.")
 
 
 def test_stage3() -> None:

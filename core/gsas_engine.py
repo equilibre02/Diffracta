@@ -264,6 +264,10 @@ class RefinementResult:
     high_correlations: list[CorrelationPair] = field(default_factory=list)
     all_refined_params: dict[str, ParamValue] = field(default_factory=dict)
     gsas_log: str = ""
+    excluded_regions: list[tuple[float, float]] = field(default_factory=list)
+    transparency: ParamValue = field(default_factory=lambda: ParamValue(0.0, None, False))
+    instrument_profile_flags: dict[str, bool] = field(default_factory=dict)
+    damping: float = 0.0
 
 
 def _sanitize_session_name(name: str) -> str:
@@ -334,13 +338,129 @@ class RietveldSession:
 
         self._mode: str = "rietveld"  # "rietveld" или "lebail"
         self._refine_scale: bool = True
+        self._damping: float = 0.0
         self._step_counter: int = 0
         self._history: list[CheckpointRecord] = []
 
     # ------------------------------------------------------------------
-    # Инициализация проекта и загрузка данных
+    # Инициализация проекта, защита от повреждения .gpx и безопасный Controls
     # ------------------------------------------------------------------
+    @staticmethod
+    def _default_controls_dict() -> dict[str, Any]:
+        return {
+            "deriv type": "analytic Hessian",
+            "min dM/M": 0.001,
+            "SVDtol": 1.0e-6,
+            "max cyc": 10,
+            "shift factor": 1.0,
+            "Marquardt": -3.0,
+            "ShowCell": False,
+            "Author": "RietveldPilot",
+            "Seq Data": [],
+            "Copy2Next": False,
+            "Reverse Seq": False,
+            "newLeBail": False,
+            "damping": 0.0,
+        }
+
+    def _get_controls_data(self) -> dict[str, Any]:
+        """Безопасно возвращает gpx.data['Controls']['data'], исключая KeyError: 'Controls'."""
+        if self.gpx is None:
+            raise EngineError("Сессия не инициализирована. Сначала вызовите load_data().")
+        controls_block = self.gpx.data.get("Controls")
+        if not isinstance(controls_block, dict):
+            controls_block = {"data": self._default_controls_dict()}
+            self.gpx.data["Controls"] = controls_block
+        data = controls_block.get("data")
+        if not isinstance(data, dict):
+            data = self._default_controls_dict()
+            controls_block["data"] = data
+        for key, default_val in self._default_controls_dict().items():
+            data.setdefault(key, default_val)
+        if hasattr(self.gpx, "names") and not any(
+            isinstance(entry, list) and entry and entry[0] == "Controls"
+            for entry in self.gpx.names
+        ):
+            self.gpx.names.insert(0, ["Controls"])
+        return data
+
+    def _restore_from_backup_file(self, backup_path: Path) -> None:
+        """Восстанавливает project.gpx из указанного непустого бэкапа."""
+        shutil.copy2(backup_path, self.gpx_path)
+        self.gpx = self._g2sc.G2Project(gpxfile=str(self.gpx_path))
+        hists = self.gpx.histograms()
+        if not hists:
+            raise EngineError(f"В резервной копии {backup_path.name} отсутствует гистограмма.")
+        self.hist = hists[0]
+        ctrl = self._get_controls_data()
+        self._damping = float(ctrl.get("damping", max(0.0, 1.0 - float(ctrl.get("shift factor", 1.0)))))
+
+    def _ensure_project_healthy(self) -> None:
+        """Проверяет целостность gpx (защита от 0-байтового файла после прерывания потока)."""
+        if self.gpx is None:
+            return
+        has_hist = (
+            isinstance(self.gpx.data, dict)
+            and bool(self.gpx.data)
+            and bool(self.gpx.histograms())
+        )
+        if has_hist:
+            if self.hist is None:
+                self.hist = self.gpx.histogram(0)
+            # Если отсутствует только секция Controls — восстанавливаем её на месте, не теряя фазы
+            self._get_controls_data()
+            return
+
+        # Автовосстановление из последнего валидного непустого бэкапа в history/
+        candidates: list[Path] = [
+            rec.gpx_backup_path
+            for rec in reversed(self._history)
+            if rec.gpx_backup_path.exists() and rec.gpx_backup_path.stat().st_size > 0
+        ]
+        if self.history_dir.exists():
+            extra = sorted(
+                (p for p in self.history_dir.glob("*.gpx") if p.stat().st_size > 0),
+                key=lambda p: p.stat().st_mtime,
+                reverse=True,
+            )
+            for p in extra:
+                if p not in candidates:
+                    candidates.append(p)
+
+        for cand in candidates:
+            try:
+                self._restore_from_backup_file(cand)
+                return
+            except Exception:
+                continue
+
+        # Если бэкапов нет, хотя бы гарантируем наличие секции Controls
+        self._get_controls_data()
+
+    def _sync_initial_checkpoint(self) -> None:
+        """Обновляет стартовый бэкап step_000.gpx, если уточнение еще не запускалось,
+        чтобы Undo до шага 0 не удалял загруженные перед расчетом фазы .cif."""
+        if len(self._history) == 1 and self._history[0].step_id == 0:
+            backup_path = self._history[0].gpx_backup_path
+            if self.gpx_path.exists() and self.gpx_path.stat().st_size > 0:
+                shutil.copy2(self.gpx_path, backup_path)
+
+    def _safe_save_gpx(self) -> None:
+        """Атомарно сохраняет project.gpx (через временный файл + os.replace)."""
+        self._ensure_project_healthy()
+        ctrl = self._get_controls_data()
+        ctrl["LastSavedAs"] = str(self.gpx_path.resolve())
+        self.gpx.filename = str(self.gpx_path.resolve())
+
+        tmp_path = self.session_dir / "project.tmp.gpx"
+        self._g2sc.SaveDictToProjFile(self.gpx.data, self.gpx.names, str(tmp_path))
+        if tmp_path.exists() and tmp_path.stat().st_size > 0:
+            os.replace(tmp_path, self.gpx_path)
+        else:
+            self.gpx.save()
+
     def _require_project(self) -> None:
+        self._ensure_project_healthy()
         if self.gpx is None or self.hist is None:
             raise EngineError("Сессия не инициализирована. Сначала вызовите load_data().")
 
@@ -394,10 +514,12 @@ class RietveldSession:
             datafile=str(self.diffraction_data.converted_path),
             iparams=str(self.instprm_path),
         )
-        self.gpx.set_Controls("cycles", int(max_cycles))
+        self.set_max_cycles(int(max_cycles))
+        self.set_damping(0.0)
 
-        # По умолчанию для ДРОН-8Т (зеркало Гёбеля): Sample displacement выключен
+        # По умолчанию для ДРОН-8Т (зеркало Гёбеля): Sample displacement и Transparency выключены
         self.set_sample_displacement(False)
+        self.set_transparency(False)
         self.set_zero_shift(False)
         self.set_background(n_coeffs=6, refine=True, bkg_type="chebyschev-1")
         # Физически осмысленная начальная оценка уровня фона (10-й процентиль Yobs вместо 1.0)
@@ -405,7 +527,7 @@ class RietveldSession:
         if np.isfinite(baseline) and baseline > 0.0:
             self.hist.Background[0][3] = baseline
 
-        self.gpx.save()
+        self._safe_save_gpx()
         self._mode = "rietveld"
         self._refine_scale = True
         self._step_counter = 0
@@ -419,7 +541,51 @@ class RietveldSession:
         self._require_project()
         if max_cycles < 1:
             raise ValueError("Число циклов уточнения должно быть >= 1.")
-        self.gpx.set_Controls("cycles", int(max_cycles))
+        ctrl = self._get_controls_data()
+        ctrl["max cyc"] = int(max_cycles)
+
+    def get_max_cycles(self) -> int:
+        """Возвращает текущее максимальное число циклов уточнения."""
+        self._require_project()
+        ctrl = self._get_controls_data()
+        return int(ctrl.get("max cyc", 10))
+
+    def set_damping(self, damping: float) -> None:
+        """Задает коэффициент демпфирования МНК (0.0 .. 0.9; 0.0 — без демпфирования).
+
+        Транслируется в GSAS-II `shift factor = 1.0 - damping` и начальный параметр
+        демпфирования Левенберга-Марквардта `Marquardt = -3 + 4 * damping`.
+        """
+        self._require_project()
+        d = float(damping)
+        if not (0.0 <= d <= 0.9):
+            raise ValueError(f"Демпфирование должно лежать в диапазоне [0.0, 0.9], получено: {d}")
+        self._damping = d
+        ctrl = self._get_controls_data()
+        ctrl["damping"] = d
+        ctrl["shift factor"] = round(max(0.1, 1.0 - d), 4)
+        ctrl["Marquardt"] = round(-3.0 + 4.0 * d, 2)
+
+    def get_damping(self) -> float:
+        """Возвращает текущий коэффициент демпфирования МНК (0.0 .. 0.9)."""
+        self._require_project()
+        ctrl = self._get_controls_data()
+        if "damping" in ctrl:
+            return float(ctrl["damping"])
+        return float(self._damping)
+
+    def get_radiation_info(self) -> dict[str, Optional[float]]:
+        """Возвращает параметры рентгеновского излучения текущей гистограммы."""
+        self._require_project()
+        inst = self.hist.InstrumentParameters
+        lam1_entry = inst.get("Lam1") or inst.get("Lam")
+        lam2_entry = inst.get("Lam2")
+        ratio_entry = inst.get("I(L2)/I(L1)")
+        return {
+            "lambda1": float(lam1_entry[1]) if lam1_entry is not None else None,
+            "lambda2": float(lam2_entry[1]) if lam2_entry is not None else None,
+            "ratio": float(ratio_entry[1]) if ratio_entry is not None else None,
+        }
 
     # ------------------------------------------------------------------
     # Управление фазами (многофазность)
@@ -476,7 +642,8 @@ class RietveldSession:
         # Синхронизируем режим LeBail для новой фазы и политику масштабирования
         phase.set_refinements({"LeBail": (self._mode == "lebail")})
         self._enforce_scale_policy()
-        self.gpx.save()
+        self._safe_save_gpx()
+        self._sync_initial_checkpoint()
         return str(phase.name)
 
     def remove_phase(self, phase_name: str) -> None:
@@ -498,14 +665,16 @@ class RietveldSession:
 
         self.gpx.update_ids()
         self._enforce_scale_policy()
-        self.gpx.save()
+        self._safe_save_gpx()
+        self._sync_initial_checkpoint()
 
     def set_phase_active(self, phase_name: str, active: bool) -> None:
         """Включает или временно отключает участие фазы в расчете (HAP 'Use')."""
         phase = self._get_phase(phase_name)
         phase.set_HAP_refinements({"Use": bool(active)}, histograms=[self.hist])
         self._enforce_scale_policy()
-        self.gpx.save()
+        self._safe_save_gpx()
+        self._sync_initial_checkpoint()
 
     # ------------------------------------------------------------------
     # Критическая политика Scale vs HAP Phase Fraction (без вырождения!)
@@ -608,6 +777,47 @@ class RietveldSession:
         self.hist.Limits("lower", lo)
         self.hist.Limits("upper", hi)
 
+    def get_limits_bounds(self) -> tuple[float, float]:
+        """Возвращает полный исходный диапазон 2theta (min, max) загруженной гистограммы."""
+        self._require_project()
+        orig = self.hist.data["Limits"][0]
+        return float(orig[0]), float(orig[1])
+
+    def get_excluded_regions(self) -> list[tuple[float, float]]:
+        """Возвращает список исключенных из уточнения областей 2theta [(low, high), ...]."""
+        self._require_project()
+        raw = self.hist.Excluded()
+        return [(float(pair[0]), float(pair[1])) for pair in raw if len(pair) == 2]
+
+    def set_excluded_regions(self, regions: list[tuple[float, float]]) -> None:
+        """Задает список исключенных интервалов 2theta [(low, high), ...]."""
+        self._require_project()
+        b_lo, b_hi = self.get_limits_bounds()
+        cleaned: list[list[float]] = []
+        for lo_raw, hi_raw in regions:
+            lo = max(b_lo, min(float(lo_raw), float(hi_raw)))
+            hi = min(b_hi, max(float(lo_raw), float(hi_raw)))
+            if hi <= lo:
+                raise ValueError(f"Некорректная исключенная область: [{lo_raw}, {hi_raw}].")
+            cleaned.append([lo, hi])
+        self.hist.Excluded(cleaned)
+
+    def add_excluded_region(self, low: float, high: float) -> list[tuple[float, float]]:
+        """Добавляет исключенный интервал 2theta [low, high]."""
+        current = self.get_excluded_regions()
+        current.append((float(low), float(high)))
+        self.set_excluded_regions(current)
+        return self.get_excluded_regions()
+
+    def remove_excluded_region(self, index: int) -> list[tuple[float, float]]:
+        """Удаляет исключенный интервал 2theta по индексу."""
+        current = self.get_excluded_regions()
+        if not (0 <= index < len(current)):
+            raise IndexError(f"Исключенная область #{index} не найдена.")
+        del current[index]
+        self.set_excluded_regions(current)
+        return self.get_excluded_regions()
+
     def set_background(
         self,
         n_coeffs: int = 6,
@@ -628,6 +838,16 @@ class RietveldSession:
                 }
             }
         )
+
+    def get_background_settings(self) -> dict[str, Any]:
+        """Возвращает текущие настройки полиномиального фона гистограммы."""
+        self._require_project()
+        bkg = self.hist.Background[0]
+        return {
+            "type": str(bkg[0]),
+            "refine": bool(bkg[1]),
+            "n_coeffs": int(bkg[2]),
+        }
 
     def add_background_peak(
         self,
@@ -743,6 +963,45 @@ class RietveldSession:
             sp[active_key][0] = float(value)
         sp[active_key][1] = bool(refine)
 
+    def set_transparency(self, refine: bool, value: Optional[float] = None) -> None:
+        """Управляет уточнением прозрачности образца (Transparency, геометрия Брэгга–Брентано)."""
+        self._require_project()
+        sp = self.hist.SampleParameters
+        if "Transparency" not in sp:
+            sp["Transparency"] = [0.0, False]
+        if value is not None:
+            sp["Transparency"][0] = float(value)
+        sp["Transparency"][1] = bool(refine)
+
+    def get_transparency(self) -> ParamValue:
+        """Возвращает текущее значение и флаг уточнения Transparency."""
+        self._require_project()
+        sp = self.hist.SampleParameters
+        entry = sp.get("Transparency", [0.0, False])
+        return ParamValue(value=float(entry[0]), esd=None, refined=bool(entry[1]), var_name=f":{self.hist.id}:Transparency")
+
+    def get_instrument_profile_flags(self) -> dict[str, bool]:
+        """Возвращает флаги уточнения инструментального профиля U, V, W, X, Y."""
+        self._require_project()
+        inst = self.hist.InstrumentParameters
+        return {k: bool(inst[k][2]) for k in ("U", "V", "W", "X", "Y") if k in inst}
+
+    def set_instrument_profile_refinement(self, **flags: bool) -> None:
+        """Управляет флагами уточнения инструментальных параметров U, V, W, X, Y.
+
+        Внимание: при наличии откалиброванного .irf эти параметры обычно держат
+        зафиксированными; ручное включение предназначено для калибровки прибора
+        или работы без эталонного .irf.
+        """
+        self._require_project()
+        inst = self.hist.InstrumentParameters
+        allowed = {"U", "V", "W", "X", "Y"}
+        for key, flag in flags.items():
+            if key not in allowed:
+                raise ValueError(f"Неизвестный инструментальный параметр профиля: {key!r}. Допустимы: U, V, W, X, Y.")
+            if key in inst:
+                inst[key][2] = bool(flag)
+
     def set_profile_refinement(
         self,
         phase_name: Optional[str] = None,
@@ -845,6 +1104,51 @@ class RietveldSession:
             flags += "F"
         atom.refinement_flags = flags if flags else " "
 
+    def set_group_uiso_refinement(
+        self,
+        phase_name: str,
+        refine_u: bool = True,
+        elements: Optional[list[str]] = None,
+        heavy_only: bool = False,
+    ) -> int:
+        """Групповое включение/выключение флага U (аналог B_overall) для атомов фазы.
+
+        Args:
+            phase_name: Имя фазы.
+            refine_u: Включить (True) или выключить (False) флаг U.
+            elements: Опциональный список химических символов (например ['Zn', 'Fe']).
+            heavy_only: Если True, затрагиваются только нелегкие атомы (исключая H, D, Li, Be, B, C, N, O, F).
+
+        Returns:
+            Число атомов, у которых обновлен флаг U.
+        """
+        light_set = {"H", "D", "LI", "BE", "B", "C", "N", "O", "F"}
+        elem_filter = {e.strip().upper() for e in elements} if elements else None
+
+        phase = self._get_phase(phase_name)
+        modified = 0
+        for atom in phase.atoms():
+            m = re.match(r"^\s*([A-Za-z]{1,2})", str(atom.type or ""))
+            elem = m.group(1).upper() if m else ""
+            if elem_filter is not None and elem not in elem_filter:
+                continue
+            if heavy_only and elem in light_set:
+                continue
+
+            cur_flags = str(atom.refinement_flags or "").upper()
+            has_x = "X" in cur_flags
+            has_f = "F" in cur_flags
+            new_flags = ("X" if has_x else "") + ("U" if refine_u else "") + ("F" if has_f else "")
+            atom.refinement_flags = new_flags if new_flags else " "
+            modified += 1
+        return modified
+
+    def clear_all_atom_refinements(self, phase_name: str) -> None:
+        """Снимает все флаги уточнения (X, U, F) со всех атомов выбранной фазы."""
+        phase = self._get_phase(phase_name)
+        for atom in phase.atoms():
+            atom.refinement_flags = " "
+
     # ------------------------------------------------------------------
     # История и откат (Undo / Checkpoints)
     # ------------------------------------------------------------------
@@ -858,7 +1162,7 @@ class RietveldSession:
         """Сохраняет снимок текущего .gpx в history/step_XXX.gpx и добавляет запись в историю."""
         step_id = self._step_counter
         backup_path = self.history_dir / f"step_{step_id:03d}.gpx"
-        self.gpx.save()
+        self._safe_save_gpx()
         shutil.copy2(self.gpx_path, backup_path)
 
         record = CheckpointRecord(
@@ -885,12 +1189,10 @@ class RietveldSession:
         if target is None:
             available = [rec.step_id for rec in self._history]
             raise EngineError(f"Шаг step_id={step_id} не найден в истории. Доступны: {available}")
-        if not target.gpx_backup_path.exists():
-            raise EngineError(f"Файл бэкапа отсутствует: {target.gpx_backup_path}")
+        if not target.gpx_backup_path.exists() or target.gpx_backup_path.stat().st_size == 0:
+            raise EngineError(f"Файл бэкапа отсутствует или поврежден: {target.gpx_backup_path}")
 
-        shutil.copy2(target.gpx_backup_path, self.gpx_path)
-        self.gpx = self._g2sc.G2Project(gpxfile=str(self.gpx_path))
-        self.hist = self.gpx.histogram(0)
+        self._restore_from_backup_file(target.gpx_backup_path)
 
         # Синхронизируем внутренний режим с восстановленным проектом
         any_lebail = any(
@@ -932,8 +1234,10 @@ class RietveldSession:
     def extract_lebail_intensities(self, cycles: int = 10, reset_reflist: bool = False) -> str:
         """Выполняет циклы извлечения интенсивностей Le Bail (GSASIIstrMain.DoLeBail)."""
         self._require_project()
+        ctrl = self._get_controls_data()
         if reset_reflist:
-            self.gpx.data["Controls"]["data"]["newLeBail"] = True
+            ctrl["newLeBail"] = True
+        self._safe_save_gpx()
         self.gpx.index_ids()
 
         buf = io.StringIO()
@@ -943,6 +1247,7 @@ class RietveldSession:
         if not ok:
             raise RefinementError(f"Ошибка извлечения интенсивностей Le Bail: {info}", gsas_log=log_text)
         self.gpx.reload()
+        self._get_controls_data()
         return log_text
 
     def run_refinement(
@@ -951,6 +1256,7 @@ class RietveldSession:
         max_cycles: Optional[int] = None,
         correlation_threshold: float = 0.85,
         lebail_init_cycles: int = 15,
+        damping: Optional[float] = None,
     ) -> RefinementResult:
         """Запускает реальный цикл уточнения GSAS-II с защитой бэкапом и проверкой ошибок."""
         self._require_project()
@@ -959,13 +1265,18 @@ class RietveldSession:
 
         if max_cycles is not None:
             self.set_max_cycles(max_cycles)
+        if damping is not None:
+            self.set_damping(damping)
+        else:
+            # Переприменяем текущее демпфирование (GSAS-II сбрасывает Marquardt после цикла)
+            self.set_damping(self._damping)
 
         # Строго соблюдаем политику Scale vs Phase Fraction перед каждым запуском
         self._enforce_scale_policy()
 
         # Сохраняем защитный бэкап текущего .gpx непосредственно перед do_refinements()
         pre_backup = self.history_dir / f"pre_step_{self._step_counter:03d}.gpx"
-        self.gpx.save()
+        self._safe_save_gpx()
         shutil.copy2(self.gpx_path, pre_backup)
 
         combined_log_parts: list[str] = []
@@ -1000,12 +1311,31 @@ class RietveldSession:
                 combined_log_parts.append(run_log2)
                 self._check_gsas_log_for_failure(run_log2)
 
-        except Exception as exc:
-            # В случае падения GSAS-II восстанавливаем неповрежденный .gpx из pre-step бэкапа
-            if pre_backup.exists():
-                shutil.copy2(pre_backup, self.gpx_path)
-                self.gpx = self._g2sc.G2Project(gpxfile=str(self.gpx_path))
-                self.hist = self.gpx.histogram(0)
+            # Проверяем целостность файла и структуры проекта после прогона GSAS-II
+            if (
+                not self.gpx_path.exists()
+                or self.gpx_path.stat().st_size == 0
+                or "Controls" not in self.gpx.data
+                or not self.gpx.histograms()
+            ):
+                raise RefinementError(
+                    "После завершения шага файл проекта .gpx оказался неполным; состояние восстановлено из бэкапа.",
+                    gsas_log="\n".join(combined_log_parts),
+                )
+            self.hist = self.gpx.histogram(0)
+            # Сохраняем пользовательский коэффициент демпфирования (GSAS-II сбрасывает Marquardt на -3)
+            self._get_controls_data()["damping"] = self._damping
+
+        except BaseException as exc:
+            # Защита от любых исключений, включая прерывание потока Streamlit (StopException),
+            # чтобы project.gpx никогда не оставался 0-байтовым или без секции Controls
+            if pre_backup.exists() and pre_backup.stat().st_size > 0:
+                try:
+                    self._restore_from_backup_file(pre_backup)
+                except Exception:
+                    pass
+            if not isinstance(exc, Exception):
+                raise
             if isinstance(exc, RefinementError):
                 raise
             raise RefinementError(
@@ -1402,6 +1732,18 @@ class RietveldSession:
             if name in var_vals
         }
 
+        transp_var = f"{hfx}Transparency"
+        transp_entry = sp.get("Transparency", [0.0, False])
+        transp_param = ParamValue(
+            value=float(transp_entry[0]),
+            esd=var_sigs.get(transp_var),
+            refined=bool(transp_entry[1]),
+            var_name=transp_var,
+        )
+
+        excluded_regions = self.get_excluded_regions()
+        inst_prof_flags = self.get_instrument_profile_flags()
+
         return RefinementResult(
             step_id=self._step_counter if step_id is None else int(step_id),
             description=description,
@@ -1422,12 +1764,16 @@ class RietveldSession:
             high_correlations=high_corrs,
             all_refined_params=all_refined,
             gsas_log=gsas_log,
+            excluded_regions=excluded_regions,
+            transparency=transp_param,
+            instrument_profile_flags=inst_prof_flags,
+            damping=self.get_damping(),
         )
 
     def export_gpx_path(self) -> Path:
         """Сохраняет и возвращает путь к текущему реальному проекту .gpx."""
         self._require_project()
-        self.gpx.save()
+        self._safe_save_gpx()
         return self.gpx_path
 
 
