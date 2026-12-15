@@ -15,7 +15,14 @@ from core.diagnostics import (
     humanize_gsas_param,
 )
 from core.dron_parser import DiffractionData
-from core.exporter import build_atoms_rows, build_summary_rows, format_val_esd
+from core.exporter import (
+    build_atoms_rows,
+    build_summary_rows,
+    export_analysis_report_html,
+    export_fit_curves_csv,
+    export_summary_csv,
+    format_val_esd,
+)
 from core.glossary import GLOSSARY, GlossaryEntry, get_glossary_entry
 from core.gsas_engine import EIGHT_PI_SQ, RefinementResult, RietveldSession
 from ui.styles import get_status_meta, severity_badge_html
@@ -472,6 +479,7 @@ def render_atoms_editor(
 def render_results_and_phases_tab(
     session: RietveldSession,
     result: Optional[RefinementResult],
+    issues: Optional[list[DiagnosticIssue]] = None,
 ) -> None:
     """Рендерит таблицу параметров val(esd), QPA и матрицу сильных корреляций."""
     if result is None:
@@ -573,6 +581,63 @@ def render_results_and_phases_tab(
             ]
         )
         st.dataframe(df_atoms, width="stretch", hide_index=True)
+
+    st.divider()
+    st.markdown("**Быстрая выгрузка сводки**")
+    cache_key = (
+        session.session_name,
+        int(result.step_id),
+        int(st.session_state.get("rp_state_version", 0)),
+    )
+    quick = st.session_state.get("rp_quick_report_cache")
+    if not isinstance(quick, dict) or quick.get("key") != cache_key:
+        exp_cache = st.session_state.get("rp_export_cache")
+        png_bytes = exp_cache.get("png") if isinstance(exp_cache, dict) else None
+        report_html = (
+            exp_cache["report_html"]
+            if (isinstance(exp_cache, dict) and exp_cache.get("report_html"))
+            else export_analysis_report_html(
+                session,
+                result,
+                issues=issues,
+                plot_png_bytes=png_bytes,
+                dpi=300,
+                style="iucr",
+            )
+        )
+        quick = {
+            "key": cache_key,
+            "summary_csv": export_summary_csv(rows),
+            "report_html": report_html,
+            "fit_curves_csv": export_fit_curves_csv(result),
+        }
+        st.session_state["rp_quick_report_cache"] = quick
+
+    q1, q2, q3 = st.columns(3, gap="small")
+    q1.download_button(
+        "📊 Сводка CSV",
+        quick["summary_csv"],
+        file_name="summary.csv",
+        mime="text/csv",
+        key="dl_quick_summary_csv",
+        width="stretch",
+    )
+    q2.download_button(
+        "📑 Отчёт HTML",
+        quick["report_html"],
+        file_name="report.html",
+        mime="text/html",
+        key="dl_quick_report_html",
+        width="stretch",
+    )
+    q3.download_button(
+        "📈 Кривые CSV",
+        quick["fit_curves_csv"],
+        file_name="fit_curves.csv",
+        mime="text/csv",
+        key="dl_quick_fit_curves_csv",
+        width="stretch",
+    )
 
 
 def render_history_and_glossary_tab(session: Optional[RietveldSession]) -> Optional[int]:

@@ -31,9 +31,11 @@ from core.dron_parser import (
     DiffractionData,
     IRFConversionResult,
     RadiationMetadata,
+    _format_instprm_float,
     convert_irf_to_instprm,
     create_default_instprm,
     load_and_convert_diffraction_data,
+    read_text_auto_encoding,
 )
 
 # Константа перевода U_iso -> B_iso (B_iso = 8 * pi^2 * U_iso)
@@ -490,12 +492,59 @@ class RietveldSession:
         if self.gpx is None or self.hist is None:
             raise EngineError("Сессия не инициализирована. Сначала вызовите load_data().")
 
+    def _apply_radiation_override_to_instprm(
+        self,
+        instprm_file: Path,
+        radiation: RadiationMetadata,
+    ) -> None:
+        """Обновляет длины волн в скопированном файле .instprm при явном radiation_override."""
+        if radiation.lambda1 is None:
+            return
+        text, _ = read_text_auto_encoding(instprm_file)
+        lines = [ln for ln in text.splitlines() if ln.strip()]
+        is_g2_fmt = any(
+            ln.startswith("#GSAS-II")
+            or re.match(r"^(?:Lam|Lam1|Lam2|I\(L2\)/I\(L1\)|Bank|Type):", ln)
+            for ln in lines
+        )
+        if not is_g2_fmt:
+            return
+
+        new_rad_lines: list[str] = []
+        if radiation.lambda2 is not None and radiation.lambda2 > 0:
+            ratio_val = radiation.ratio if radiation.ratio is not None else 0.5
+            new_rad_lines.extend(
+                [
+                    f"Lam1:{_format_instprm_float(float(radiation.lambda1))}",
+                    f"Lam2:{_format_instprm_float(float(radiation.lambda2))}",
+                    f"I(L2)/I(L1):{_format_instprm_float(float(ratio_val))}",
+                ]
+            )
+        else:
+            new_rad_lines.append(f"Lam:{_format_instprm_float(float(radiation.lambda1))}")
+
+        out_lines: list[str] = []
+        inserted = False
+        rad_prefixes = ("Lam:", "Lam1:", "Lam2:", "I(L2)/I(L1):")
+        for ln in lines:
+            if ln.startswith(rad_prefixes):
+                if not inserted:
+                    out_lines.extend(new_rad_lines)
+                    inserted = True
+                continue
+            out_lines.append(ln)
+        if not inserted:
+            out_lines.extend(new_rad_lines)
+
+        instprm_file.write_text("\n".join(out_lines) + "\n", encoding="ascii")
+
     def load_data(
         self,
         data_path: Path,
         irf_path: Optional[Path] = None,
         instprm_path: Optional[Path] = None,
         max_cycles: int = 10,
+        radiation_override: Optional[RadiationMetadata] = None,
     ) -> DiffractionData:
         """Загружает экспериментальную дифрактограмму и приборный профиль в новый проект .gpx."""
         data_file = Path(data_path)
@@ -505,26 +554,47 @@ class RietveldSession:
         )
         assert self.diffraction_data.converted_path is not None
 
+        if radiation_override is not None and radiation_override.lambda1 is not None:
+            effective_rad = RadiationMetadata(
+                lambda1=float(radiation_override.lambda1),
+                lambda2=(
+                    float(radiation_override.lambda2)
+                    if radiation_override.lambda2 is not None and radiation_override.lambda2 > 0
+                    else None
+                ),
+                lambdam=radiation_override.lambdam,
+                ratio=(
+                    float(radiation_override.ratio)
+                    if radiation_override.ratio is not None
+                    else (0.5 if (radiation_override.lambda2 is not None and radiation_override.lambda2 > 0) else None)
+                ),
+            )
+            self.diffraction_data.radiation = effective_rad
+        else:
+            effective_rad = self.diffraction_data.radiation
+
         if instprm_path is not None:
             src_inst = Path(instprm_path)
             if not src_inst.exists():
                 raise FileNotFoundError(f"Файл .instprm не найден: {src_inst}")
             dst_inst = self.session_dir / src_inst.name
             shutil.copy2(src_inst, dst_inst)
+            if radiation_override is not None and radiation_override.lambda1 is not None:
+                self._apply_radiation_override_to_instprm(dst_inst, effective_rad)
             self.instprm_path = dst_inst
             self.inst_conversion = None
         elif irf_path is not None:
             self.inst_conversion = convert_irf_to_instprm(
                 irf_path=Path(irf_path),
                 workspace_dir=self.session_dir,
-                radiation_override=self.diffraction_data.radiation,
+                radiation_override=effective_rad,
             )
             self.instprm_path = self.inst_conversion.output_path
         else:
             default_prm = create_default_instprm(
                 workspace_dir=self.session_dir,
                 instruments_dir=DEFAULT_INSTRUMENTS_DIR,
-                radiation_override=self.diffraction_data.radiation,
+                radiation_override=effective_rad,
             )
             self.instprm_path = default_prm.output_path
             self.inst_conversion = None
@@ -542,6 +612,14 @@ class RietveldSession:
             datafile=str(self.diffraction_data.converted_path),
             iparams=str(self.instprm_path),
         )
+        if not self.diffraction_data.radiation.has_wavelengths:
+            rad_info = self.get_radiation_info()
+            if rad_info.get("lambda1") is not None:
+                self.diffraction_data.radiation = RadiationMetadata(
+                    lambda1=rad_info.get("lambda1"),
+                    lambda2=rad_info.get("lambda2"),
+                    ratio=rad_info.get("ratio"),
+                )
         self.set_max_cycles(int(max_cycles))
         self.set_damping(0.0)
 

@@ -13,13 +13,19 @@ from core.dron_parser import (
     DEFAULT_INSTRUMENTS_DIR,
     DEFAULT_SAMPLES_DIR,
     DEFAULT_WORKSPACE_DIR,
+    RADIATION_PRESET_LABELS,
+    RADIATION_PRESETS,
+    RadiationMetadata,
 )
 from core.exporter import (
     build_atoms_rows,
     build_summary_rows,
+    export_analysis_report_html,
+    export_analysis_report_markdown,
     export_article_bundle,
     export_atoms_csv,
     export_atoms_latex,
+    export_fit_curves_csv,
     export_gpx_copy,
     export_phase_cifs,
     export_publication_plot,
@@ -84,11 +90,14 @@ def init_state() -> None:
         st.session_state["rp_state_version"] = 0
     if "rp_export_cache" not in st.session_state:
         st.session_state["rp_export_cache"] = None
+    if "rp_quick_report_cache" not in st.session_state:
+        st.session_state["rp_quick_report_cache"] = None
 
 
 def bump_state_version() -> None:
     st.session_state["rp_state_version"] += 1
     st.session_state["rp_export_cache"] = None
+    st.session_state["rp_quick_report_cache"] = None
 
 
 def _save_uploaded_file(uploaded_file: Any, target_dir: Path) -> Path:
@@ -339,10 +348,59 @@ def render_sidebar(sess: RietveldSession) -> None:
                 st.rerun()
 
             up_data = st.file_uploader(
-                "Дифрактограмма (.txt ДРОН-8Т, .xy, .xye)",
-                type=["txt", "xy", "xye"],
+                "Дифрактограмма (.txt, .dat, .xy, .xye)",
+                type=["txt", "dat", "xy", "xye"],
                 key=f"up_data_v{v}",
             )
+
+            rad_choice = st.selectbox(
+                "Излучение (трубка / λ)",
+                options=list(RADIATION_PRESET_LABELS.keys()),
+                format_func=lambda k: RADIATION_PRESET_LABELS[k],
+                key="sel_radiation_preset",
+            )
+            rad_override: Optional[RadiationMetadata] = RADIATION_PRESETS.get(rad_choice)
+            if rad_choice == "manual":
+                c_r1, c_r2, c_r3 = st.columns(3, gap="small")
+                man_l1 = float(
+                    c_r1.number_input(
+                        "λ₁ (Å)",
+                        min_value=0.1,
+                        max_value=5.0,
+                        value=1.54060,
+                        step=0.0001,
+                        format="%.5f",
+                        key="num_rad_lam1",
+                    )
+                )
+                man_l2 = float(
+                    c_r2.number_input(
+                        "λ₂ (0=моно)",
+                        min_value=0.0,
+                        max_value=5.0,
+                        value=1.54440,
+                        step=0.0001,
+                        format="%.5f",
+                        key="num_rad_lam2",
+                    )
+                )
+                man_ratio = float(
+                    c_r3.number_input(
+                        "R",
+                        min_value=0.0,
+                        max_value=2.0,
+                        value=0.5,
+                        step=0.05,
+                        format="%.3f",
+                        key="num_rad_ratio",
+                        disabled=(man_l2 <= 0.0),
+                    )
+                )
+                rad_override = RadiationMetadata(
+                    lambda1=man_l1,
+                    lambda2=man_l2 if man_l2 > 0.0 else None,
+                    ratio=man_ratio if man_l2 > 0.0 else None,
+                )
 
             irf_presets = (
                 sorted(DEFAULT_INSTRUMENTS_DIR.glob("*.irf"))
@@ -386,6 +444,7 @@ def render_sidebar(sess: RietveldSession) -> None:
                         irf_path=irf_path,
                         instprm_path=instprm_path,
                         max_cycles=5,
+                        radiation_override=rad_override,
                     )
                     st.session_state["rp_result"] = None
                     st.session_state["rp_prev_result"] = None
@@ -402,8 +461,8 @@ def render_sidebar(sess: RietveldSession) -> None:
                 l2 = f"{rad['lambda2']:.5f}" if rad.get("lambda2") else "—"
                 rr = f"{rad['ratio']:.3f}" if rad.get("ratio") else "—"
                 st.caption(
-                    f"Излучение: λ₁ = `{l1}` Å · λ₂ = `{l2}` Å · R = `{rr}`  \n"
-                    f"Точек: `{sess.diffraction_data.num_points}`"
+                    f"Формат: `{sess.diffraction_data.source_format}` · Точек: `{sess.diffraction_data.num_points}`  \n"
+                    f"Излучение: λ₁ = `{l1}` Å · λ₂ = `{l2}` Å · R = `{rr}`"
                 )
 
                 render_label_with_help("Диапазон 2θ (Limits)", "limits")
@@ -886,6 +945,25 @@ def render_sidebar(sess: RietveldSession) -> None:
                     atoms_csv_bytes = export_atoms_csv(atom_rows) if atom_rows else b""
                     atoms_tex_bytes = export_atoms_latex(atom_rows).encode("utf-8") if atom_rows else b""
 
+                    cur_issues = st.session_state.get("rp_issues") or analyze_refinement(cur_res)
+                    fit_curves_bytes = export_fit_curves_csv(cur_res)
+                    report_md_bytes = export_analysis_report_markdown(
+                        sess,
+                        cur_res,
+                        issues=cur_issues,
+                    ).encode("utf-8")
+                    report_html_bytes = export_analysis_report_html(
+                        sess,
+                        cur_res,
+                        issues=cur_issues,
+                        plot_png_bytes=png_bytes,
+                        dpi=int(exp_dpi),
+                        style=exp_style,
+                        two_theta_range=crop,
+                        show_background=exp_show_bkg,
+                        show_metrics_box=exp_show_metrics,
+                    )
+
                     exp_tmp = sess.session_dir / "_ui_export"
                     gpx_copy = export_gpx_copy(sess, exp_tmp / "project.gpx")
                     gpx_bytes = gpx_copy.read_bytes()
@@ -895,6 +973,7 @@ def render_sidebar(sess: RietveldSession) -> None:
                     zip_bytes = export_article_bundle(
                         sess, cur_res, dpi=int(exp_dpi), style=exp_style,
                         two_theta_range=crop, show_background=exp_show_bkg, show_metrics_box=exp_show_metrics,
+                        issues=cur_issues,
                     )
 
                     st.session_state["rp_export_cache"] = {
@@ -905,6 +984,9 @@ def render_sidebar(sess: RietveldSession) -> None:
                         "tex": tex_text.encode("utf-8"),
                         "atoms_csv": atoms_csv_bytes,
                         "atoms_tex": atoms_tex_bytes,
+                        "fit_curves_csv": fit_curves_bytes,
+                        "report_md": report_md_bytes,
+                        "report_html": report_html_bytes,
                         "gpx": gpx_bytes,
                         "cifs": cif_bytes_map,
                         "zip": zip_bytes,
@@ -923,6 +1005,33 @@ def render_sidebar(sess: RietveldSession) -> None:
                         a1, a2 = st.columns(2)
                         a1.download_button("🧬 Атомы CSV", cache["atoms_csv"], file_name="atoms.csv", mime="text/csv", width="stretch")
                         a2.download_button("🧬 Атомы TeX", cache["atoms_tex"], file_name="atoms.tex", mime="application/x-tex", width="stretch")
+                    if cache.get("report_html") and cache.get("report_md"):
+                        r1, r2 = st.columns(2)
+                        r1.download_button(
+                            "📑 Отчёт HTML",
+                            cache["report_html"],
+                            file_name="report.html",
+                            mime="text/html",
+                            key="dl_sb_report_html",
+                            width="stretch",
+                        )
+                        r2.download_button(
+                            "📝 Отчёт MD",
+                            cache["report_md"],
+                            file_name="report.md",
+                            mime="text/markdown",
+                            key="dl_sb_report_md",
+                            width="stretch",
+                        )
+                    if cache.get("fit_curves_csv"):
+                        st.download_button(
+                            "📈 Кривые CSV",
+                            cache["fit_curves_csv"],
+                            file_name="fit_curves.csv",
+                            mime="text/csv",
+                            key="dl_sb_fit_curves_csv",
+                            width="stretch",
+                        )
                     st.download_button("💾 Проект GSAS-II (.gpx)", cache["gpx"], file_name="project.gpx", mime="application/octet-stream", width="stretch")
                     for cif_name, cif_data in cache["cifs"].items():
                         st.download_button(f"💎 {cif_name}", cif_data, file_name=cif_name, mime="chemical/x-cif", width="stretch")

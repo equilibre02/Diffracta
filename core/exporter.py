@@ -13,13 +13,16 @@
 
 from __future__ import annotations
 
+import base64
 import csv
+import html
 import io
 import math
 import re
 import shutil
 import zipfile
 from dataclasses import dataclass
+from datetime import datetime
 from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
 from typing import Any, Optional
@@ -30,6 +33,12 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 
+from core.diagnostics import (
+    DiagnosticIssue,
+    DiagnosticSeverity,
+    analyze_refinement,
+    humanize_gsas_param,
+)
 from core.dron_parser import RadiationMetadata
 from core.gsas_engine import EIGHT_PI_SQ, ParamValue, RefinementResult, RietveldSession
 
@@ -786,6 +795,544 @@ def export_atoms_latex(
     return text
 
 
+def export_fit_curves_csv(
+    result: RefinementResult,
+    output_path: Optional[Path] = None,
+) -> bytes:
+    """Экспортирует кривые профиля (two_theta, y_obs, y_calc, y_bkg, y_diff) в CSV (UTF-8-BOM)."""
+    sio = io.StringIO()
+    writer = csv.writer(sio, lineterminator="\n")
+    writer.writerow(["two_theta", "y_obs", "y_calc", "y_bkg", "y_diff"])
+    for tth, y_o, y_c, y_b, y_d in zip(
+        result.two_theta,
+        result.y_obs,
+        result.y_calc,
+        result.y_bkg,
+        result.y_diff,
+    ):
+        writer.writerow([f"{float(tth):.6f}", f"{float(y_o):.6f}", f"{float(y_c):.6f}", f"{float(y_b):.6f}", f"{float(y_d):.6f}"])
+
+    payload = ("\ufeff" + sio.getvalue()).encode("utf-8")
+    if output_path is not None:
+        out = Path(output_path)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_bytes(payload)
+    return payload
+
+
+def _resolve_report_context(
+    session: RietveldSession,
+    result: RefinementResult,
+    issues: Optional[list[DiagnosticIssue]],
+) -> dict[str, Any]:
+    """Собирает единый контекст метаданных, фаз, атомов, Критика и истории для сводного отчета."""
+    data = session.diffraction_data
+    sample_name = (
+        (data.sample_name or data.source_path.name)
+        if data is not None
+        else session.session_name
+    )
+    source_file = data.source_path.name if data is not None else "—"
+    source_format = data.source_format if data is not None else "—"
+
+    radiation: Optional[RadiationMetadata] = data.radiation if (data is not None and data.radiation.has_wavelengths) else None
+    if radiation is None and session.gpx is not None:
+        rad_info = session.get_radiation_info()
+        if rad_info.get("lambda1") is not None:
+            radiation = RadiationMetadata(
+                lambda1=rad_info.get("lambda1"),
+                lambda2=rad_info.get("lambda2"),
+                ratio=rad_info.get("ratio"),
+            )
+
+    excluded = list(result.excluded_regions)
+    if not excluded and session.gpx is not None:
+        excluded = session.get_excluded_regions()
+
+    resolved_issues = list(issues) if issues is not None else analyze_refinement(current=result, previous=None)
+    history = session.get_history() if session.gpx is not None else []
+    phase_name_map = {ph.phase_id: ph.name for ph in result.phases.values()}
+    active_phases = [ph for ph in result.phases.values() if ph.active]
+    atom_rows = build_atoms_rows(result, active_only=True) if result.mode != "lebail" else []
+
+    return {
+        "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "session_name": session.session_name,
+        "sample_name": sample_name,
+        "source_file": source_file,
+        "source_format": source_format,
+        "radiation": radiation,
+        "excluded_regions": excluded,
+        "issues": resolved_issues,
+        "history": history,
+        "phase_name_map": phase_name_map,
+        "active_phases": active_phases,
+        "atom_rows": atom_rows,
+        "summary_rows": build_summary_rows(result, sample_name=sample_name, radiation=radiation),
+    }
+
+
+def _format_radiation_summary(radiation: Optional[RadiationMetadata]) -> str:
+    if radiation is None or radiation.lambda1 is None:
+        return "—"
+    parts = [f"λ₁ = {radiation.lambda1:.5f} Å"]
+    if radiation.lambda2 is not None:
+        parts.append(f"λ₂ = {radiation.lambda2:.5f} Å")
+    if radiation.ratio is not None:
+        parts.append(f"R = {radiation.ratio:.3f}")
+    return ", ".join(parts)
+
+
+def _format_phase_report_records(result: RefinementResult) -> list[dict[str, str]]:
+    records: list[dict[str, str]] = []
+    for ph in result.phases.values():
+        if not ph.active:
+            continue
+        wt_esd = (
+            ph.weight_fraction_esd_pct
+            if (ph.weight_fraction_esd_pct is not None and ph.weight_fraction_esd_pct > 0)
+            else None
+        )
+        qpa_str = (
+            format_val_esd(ph.weight_fraction_pct, wt_esd, fixed_decimals=2)
+            if ph.weight_fraction_pct is not None
+            else "—"
+        )
+        c = ph.cell
+        md_str = (
+            f"{_format_param_value(ph.march_dollase, 3)} {ph.march_dollase_hkl}"
+            if (ph.march_dollase.refined or abs(ph.march_dollase.value - 1.0) > 1e-6)
+            else "1.000 (fix)"
+        )
+        records.append(
+            {
+                "Фаза": ph.name,
+                "Пр. группа": ph.space_group or "—",
+                "QPA (wt.%)": qpa_str,
+                "R_F (%)": f"{ph.rf:.2f}" if ph.rf is not None else "—",
+                "R_F² (%)": f"{ph.rf2:.2f}" if ph.rf2 is not None else "—",
+                "a (Å)": _format_param_value(c.a, 4),
+                "b (Å)": _format_param_value(c.b, 4),
+                "c (Å)": _format_param_value(c.c, 4),
+                "α (°)": _format_param_value(c.alpha, 3),
+                "β (°)": _format_param_value(c.beta, 3),
+                "γ (°)": _format_param_value(c.gamma, 3),
+                "V (Å³)": _format_param_value(c.volume, 2),
+                "Size (нм)": _format_param_value(ph.size, 1, scale=1000.0),
+                "Mustrain (10⁻⁶)": _format_param_value(ph.mustrain, 1),
+                "March–Dollase": md_str,
+            }
+        )
+    return records
+
+
+def export_analysis_report_markdown(
+    session: RietveldSession,
+    result: RefinementResult,
+    issues: Optional[list[DiagnosticIssue]] = None,
+    output_path: Optional[Path] = None,
+) -> str:
+    """Формирует единый самодостаточный аналитический отчёт в формате Markdown."""
+    ctx = _resolve_report_context(session, result, issues)
+    m = result.metrics
+    rad: Optional[RadiationMetadata] = ctx["radiation"]
+    excl_list: list[tuple[float, float]] = ctx["excluded_regions"]
+    excl_text = (
+        ", ".join(f"{lo:.2f}°–{hi:.2f}°" for lo, hi in excl_list)
+        if excl_list
+        else "Нет"
+    )
+    mode_label = "Le Bail (бесструктурный)" if result.mode == "lebail" else "Полный метод Ритвельда"
+
+    lines: list[str] = [
+        f"# Отчёт по полнопрофильному рентгеноструктурному анализу — {ctx['sample_name']}",
+        "",
+        f"*Сформировано в RietveldPilot: {ctx['generated_at']}*",
+        "",
+        "## 1. Метаданные эксперимента и глобальные параметры",
+        "",
+        "| Параметр | Значение |",
+        "| :--- | :--- |",
+        f"| Сессия | `{ctx['session_name']}` |",
+        f"| Образец | {ctx['sample_name']} |",
+        f"| Исходный файл | `{ctx['source_file']}` (формат: `{ctx['source_format']}`) |",
+        f"| Излучение | {_format_radiation_summary(rad)} |",
+        f"| Режим уточнения | {mode_label} |",
+        f"| Текущий шаг | #{result.step_id}: {result.description} |",
+        f"| Диапазон 2θ | {result.limits[0]:.2f}° — {result.limits[1]:.2f}° |",
+        f"| Исключённые области 2θ | {excl_text} |",
+        f"| Zero-shift (°) | `{_format_param_value(result.zero, 4)}` |",
+        f"| Sample displacement ({result.sample_displacement_key}, мкм) | `{_format_param_value(result.sample_displacement, 2)}` |",
+        f"| Transparency | `{_format_param_value(result.transparency, 4)}` |",
+        f"| Асимметрия SH/L | `{_format_param_value(result.sh_l, 4)}` |",
+        f"| Демпфирование (Damping) | `{result.damping:.2f}` |",
+        "",
+        "## 2. Метрики качества подгонки",
+        "",
+        "| Метрика | Значение | Единицы |",
+        "| :--- | :--- | :--- |",
+        f"| R_wp | {f'{m.rwp:.2f}' if m.rwp is not None else '—'} | % |",
+        f"| R_p | {f'{m.rp:.2f}' if m.rp is not None else '—'} | % |",
+        f"| R_exp | {f'{m.rexp:.2f}' if m.rexp is not None else '—'} | % |",
+        f"| GOF | {f'{m.gof:.3f}' if m.gof is not None else '—'} | — |",
+        f"| χ² | {f'{m.chi2:.3f}' if m.chi2 is not None else '—'} | — |",
+        f"| Max shift/ESD (Δ/σ) | {f'{m.max_shift_esd:.3f}' if m.max_shift_esd is not None else '—'} | — |",
+        f"| Сходимость МНК | {'Да' if (m.converged and (m.max_shift_esd is None or m.max_shift_esd <= 0.1)) else 'Требуются циклы'} | — |",
+        f"| Число точек (N_obs) / параметров (N_vars) | {m.n_obs} / {m.n_vars} | — |",
+        "",
+        "## 3. Сводная таблица активных фаз (формат IUCr `val(esd)`)",
+        "",
+    ]
+
+    phase_records = _format_phase_report_records(result)
+    if phase_records:
+        cols = list(phase_records[0].keys())
+        lines.append("| " + " | ".join(cols) + " |")
+        lines.append("| " + " | ".join([":---"] * len(cols)) + " |")
+        for rec in phase_records:
+            lines.append("| " + " | ".join(rec[c] for c in cols) + " |")
+    else:
+        lines.append("_Активные фазы отсутствуют._")
+    lines.append("")
+
+    atom_rows: list[AtomTableRow] = ctx["atom_rows"]
+    if atom_rows:
+        lines.extend(
+            [
+                "## 4. Кристаллографическая таблица атомных параметров",
+                "",
+                export_atoms_markdown(atom_rows).strip(),
+                "",
+            ]
+        )
+    else:
+        lines.extend(
+            [
+                "## 4. Кристаллографическая таблица атомных параметров",
+                "",
+                "_В режиме Le Bail или при отсутствии атомной модели не формируется._",
+                "",
+            ]
+        )
+
+    lines.extend(["## 5. Диагностика «Научного критика» и сильные корреляции", ""])
+    issues_list: list[DiagnosticIssue] = ctx["issues"]
+    if issues_list:
+        for iss in issues_list:
+            lines.append(
+                f"- **[{iss.severity.value} · `{iss.code}`] {iss.title}**  \n"
+                f"  {iss.explanation}  \n"
+                f"  *Рекомендация:* {iss.recommendation}"
+            )
+    else:
+        lines.append("- Замечаний нет.")
+    lines.append("")
+
+    if result.high_correlations:
+        phase_map = ctx["phase_name_map"]
+        lines.extend(
+            [
+                "### Сильные корреляции (|r| > 0.85)",
+                "",
+                "| Параметр 1 | Параметр 2 | r |",
+                "| :--- | :--- | :---: |",
+            ]
+        )
+        for corr in result.high_correlations:
+            v1 = humanize_gsas_param(corr.var1, phase_map)
+            v2 = humanize_gsas_param(corr.var2, phase_map)
+            lines.append(f"| {v1} | {v2} | {corr.correlation:.3f} |")
+        lines.append("")
+    else:
+        lines.extend(["Корреляций с `|r| > 0.85` не обнаружено.", ""])
+
+    lines.extend(
+        [
+            "## 6. Журнал истории шагов",
+            "",
+            "| Шаг | Описание | R_wp (%) | GOF | Время |",
+            "| :---: | :--- | :---: | :---: | :--- |",
+        ]
+    )
+    history = ctx["history"]
+    if history:
+        for rec in history:
+            rwp_s = f"{rec.rwp:.2f}" if rec.rwp is not None else "—"
+            gof_s = f"{rec.gof:.3f}" if rec.gof is not None else "—"
+            lines.append(f"| {rec.step_id} | {rec.description} | {rwp_s} | {gof_s} | {rec.timestamp} |")
+    else:
+        lines.append("| 0 | Нет записей истории | — | — | — |")
+
+    text = "\n".join(lines) + "\n"
+    if output_path is not None:
+        out = Path(output_path)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(text, encoding="utf-8")
+    return text
+
+
+def export_analysis_report_html(
+    session: RietveldSession,
+    result: RefinementResult,
+    issues: Optional[list[DiagnosticIssue]] = None,
+    plot_png_bytes: Optional[bytes] = None,
+    dpi: int = 300,
+    style: str = "iucr",
+    two_theta_range: Optional[tuple[float, float]] = None,
+    show_background: bool = True,
+    show_metrics_box: bool = True,
+    output_path: Optional[Path] = None,
+) -> bytes:
+    """Формирует самодостаточный печатный HTML-отчёт (без внешних CDN) со встроенным графиком PNG."""
+    ctx = _resolve_report_context(session, result, issues)
+    m = result.metrics
+    rad: Optional[RadiationMetadata] = ctx["radiation"]
+
+    if plot_png_bytes is None:
+        plot_png_bytes = export_publication_plot(
+            result=result,
+            fmt="png",
+            dpi=int(dpi),
+            style=style,
+            two_theta_range=two_theta_range,
+            show_background=show_background,
+            show_metrics_box=show_metrics_box,
+        )
+    img_b64 = base64.b64encode(plot_png_bytes).decode("ascii")
+
+    excl_list: list[tuple[float, float]] = ctx["excluded_regions"]
+    excl_text = ", ".join(f"{lo:.2f}°–{hi:.2f}°" for lo, hi in excl_list) if excl_list else "Нет"
+    mode_label = "Le Bail (бесструктурный)" if result.mode == "lebail" else "Полный метод Ритвельда"
+    conv_ok = bool(m.converged and (m.max_shift_esd is None or m.max_shift_esd <= 0.1))
+
+    phase_records = _format_phase_report_records(result)
+    if phase_records:
+        p_cols = list(phase_records[0].keys())
+        phases_thead = "".join(f"<th>{html.escape(c)}</th>" for c in p_cols)
+        phases_tbody = "".join(
+            "<tr>" + "".join(f"<td>{html.escape(rec[c])}</td>" for c in p_cols) + "</tr>"
+            for rec in phase_records
+        )
+        phases_html = (
+            f'<div class="table-wrap"><table><thead><tr>{phases_thead}</tr></thead>'
+            f"<tbody>{phases_tbody}</tbody></table></div>"
+        )
+    else:
+        phases_html = '<p class="muted">Активные фазы отсутствуют.</p>'
+
+    atom_rows: list[AtomTableRow] = ctx["atom_rows"]
+    if atom_rows:
+        atom_headers = ("Фаза", "Атом", "Элем.", "Кратн.", "x", "y", "z", "frac", "U_iso/U_eq (Å²)", "B_iso (Å²)", "ADP", "Флаги")
+        atoms_thead = "".join(f"<th>{html.escape(h)}</th>" for h in atom_headers)
+        atoms_tbody = "".join(
+            "<tr>"
+            f"<td>{html.escape(r.phase)}</td>"
+            f"<td><b>{html.escape(r.label)}</b></td>"
+            f"<td>{html.escape(r.element)}</td>"
+            f"<td>{r.mult}</td>"
+            f'<td class="mono">{html.escape(r.x_str)}</td>'
+            f'<td class="mono">{html.escape(r.y_str)}</td>'
+            f'<td class="mono">{html.escape(r.z_str)}</td>'
+            f'<td class="mono">{html.escape(r.frac_str)}</td>'
+            f'<td class="mono">{html.escape(r.u_iso_str)}</td>'
+            f'<td class="mono">{html.escape(r.b_iso_str)}</td>'
+            f"<td>{html.escape(r.adp_type)}</td>"
+            f"<td>{html.escape(r.refine_flags or 'fix')}</td>"
+            "</tr>"
+            for r in atom_rows
+        )
+        atoms_html = (
+            f'<div class="table-wrap"><table><thead><tr>{atoms_thead}</tr></thead>'
+            f"<tbody>{atoms_tbody}</tbody></table></div>"
+        )
+    else:
+        atoms_html = '<p class="muted">Атомная таблица недоступна (режим Le Bail или отсутствие атомной модели).</p>'
+
+    sev_class_map = {
+        DiagnosticSeverity.ERROR: "sev-error",
+        DiagnosticSeverity.WARNING: "sev-warn",
+        DiagnosticSeverity.INFO: "sev-info",
+        DiagnosticSeverity.OK: "sev-ok",
+    }
+    issues_cards = []
+    for iss in ctx["issues"]:
+        scls = sev_class_map.get(iss.severity, "sev-info")
+        issues_cards.append(
+            f'<div class="issue-card {scls}">'
+            f'<div class="issue-head"><span class="badge">{html.escape(iss.severity.value)}</span> '
+            f'<span class="mono">{html.escape(iss.code)}</span> — <strong>{html.escape(iss.title)}</strong></div>'
+            f'<div class="issue-body">{html.escape(iss.explanation)}</div>'
+            f'<div class="issue-rec"><b>Рекомендация:</b> {html.escape(iss.recommendation)}</div>'
+            "</div>"
+        )
+    issues_html = "\n".join(issues_cards) if issues_cards else '<p class="muted">Замечаний нет.</p>'
+
+    if result.high_correlations:
+        pmap = ctx["phase_name_map"]
+        corr_rows_html = "".join(
+            "<tr>"
+            f"<td>{html.escape(humanize_gsas_param(c.var1, pmap))}</td>"
+            f"<td>{html.escape(humanize_gsas_param(c.var2, pmap))}</td>"
+            f'<td class="mono">{c.correlation:.3f}</td>'
+            "</tr>"
+            for c in result.high_correlations
+        )
+        corr_html = (
+            "<h3>Сильные корреляции (|r| &gt; 0.85)</h3>"
+            '<div class="table-wrap"><table><thead><tr><th>Параметр 1</th><th>Параметр 2</th><th>r</th></tr></thead>'
+            f"<tbody>{corr_rows_html}</tbody></table></div>"
+        )
+    else:
+        corr_html = '<p class="muted">Сильных корреляций (|r| &gt; 0.85) не обнаружено.</p>'
+
+    hist_rows_html = "".join(
+        "<tr>"
+        f"<td>{rec.step_id}</td>"
+        f"<td>{html.escape(rec.description)}</td>"
+        f'<td class="mono">{f"{rec.rwp:.2f}" if rec.rwp is not None else "—"}</td>'
+        f'<td class="mono">{f"{rec.gof:.3f}" if rec.gof is not None else "—"}</td>'
+        f'<td class="mono">{html.escape(rec.timestamp)}</td>'
+        "</tr>"
+        for rec in ctx["history"]
+    )
+    history_html = (
+        '<div class="table-wrap"><table><thead><tr><th>Шаг</th><th>Описание</th><th>R_wp (%)</th><th>GOF</th><th>Время</th></tr></thead>'
+        f"<tbody>{hist_rows_html or '<tr><td colspan=5>Нет записей истории</td></tr>'}</tbody></table></div>"
+    )
+
+    doc_html = f"""<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<title>RietveldPilot — Отчёт: {html.escape(ctx['sample_name'])}</title>
+<style>
+  @page {{ margin: 14mm; size: A4; }}
+  * {{ box-sizing: border-box; }}
+  body {{
+    font-family: system-ui, -apple-system, 'Segoe UI', Roboto, Arial, sans-serif;
+    color: #18181b;
+    background: #ffffff;
+    margin: 0;
+    padding: 24px 32px;
+    line-height: 1.45;
+    font-size: 13px;
+  }}
+  .container {{ max-width: 1080px; margin: 0 auto; }}
+  .doc-header {{
+    border-bottom: 2px solid #18181b;
+    padding-bottom: 10px;
+    margin-bottom: 18px;
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-end;
+    gap: 16px;
+  }}
+  h1 {{ font-size: 20px; margin: 0; font-weight: 700; }}
+  h2 {{ font-size: 15px; margin: 22px 0 8px 0; border-bottom: 1px solid #e4e4e7; padding-bottom: 4px; }}
+  h3 {{ font-size: 13.5px; margin: 14px 0 6px 0; }}
+  .sub {{ color: #52525b; font-size: 12px; }}
+  .mono {{ font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 12px; }}
+  .muted {{ color: #71717a; }}
+  .kpi-grid {{
+    display: grid;
+    grid-template-columns: repeat(5, 1fr);
+    gap: 10px;
+    margin: 12px 0 18px 0;
+  }}
+  .kpi {{
+    border: 1px solid #d4d4d8;
+    border-radius: 6px;
+    padding: 8px 10px;
+    background: #fafafa;
+  }}
+  .kpi-label {{ font-size: 11px; color: #52525b; text-transform: uppercase; letter-spacing: 0.03em; }}
+  .kpi-val {{ font-size: 16px; font-weight: 700; margin-top: 2px; }}
+  .table-wrap {{ overflow-x: auto; margin-bottom: 10px; }}
+  table {{ width: 100%; border-collapse: collapse; font-size: 12px; }}
+  th, td {{ border: 1px solid #d4d4d8; padding: 5px 8px; text-align: left; vertical-align: top; }}
+  th {{ background: #f4f4f5; font-weight: 600; }}
+  .plot-box {{ text-align: center; margin: 14px 0; page-break-inside: avoid; }}
+  .plot-box img {{ max-width: 100%; height: auto; border: 1px solid #e4e4e7; }}
+  .issue-card {{
+    border: 1px solid #d4d4d8;
+    border-left-width: 4px;
+    border-radius: 5px;
+    padding: 8px 10px;
+    margin-bottom: 8px;
+    page-break-inside: avoid;
+  }}
+  .sev-error {{ border-left-color: #dc2626; background: #fef2f2; }}
+  .sev-warn {{ border-left-color: #d97706; background: #fffbeb; }}
+  .sev-info {{ border-left-color: #2563eb; background: #eff6ff; }}
+  .sev-ok {{ border-left-color: #16a34a; background: #f0fdf4; }}
+  .badge {{ font-weight: 700; font-size: 11px; }}
+  .issue-body {{ margin-top: 4px; }}
+  .issue-rec {{ margin-top: 3px; color: #3f3f46; font-size: 12px; }}
+  @media print {{
+    body {{ padding: 0; }}
+    h2 {{ page-break-after: avoid; }}
+  }}
+</style>
+</head>
+<body>
+<div class="container">
+  <div class="doc-header">
+    <div>
+      <h1>Отчёт по рентгеноструктурному анализу: {html.escape(ctx['sample_name'])}</h1>
+      <div class="sub">Сессия: <span class="mono">{html.escape(ctx['session_name'])}</span> · Режим: {html.escape(mode_label)} · Шаг #{result.step_id}: {html.escape(result.description)}</div>
+    </div>
+    <div class="sub">RietveldPilot (GSAS-II)<br>{html.escape(ctx['generated_at'])}</div>
+  </div>
+
+  <div class="kpi-grid">
+    <div class="kpi"><div class="kpi-label">R_wp</div><div class="kpi-val">{f"{m.rwp:.2f}%" if m.rwp is not None else "—"}</div></div>
+    <div class="kpi"><div class="kpi-label">R_p / R_exp</div><div class="kpi-val">{f"{m.rp:.2f}%" if m.rp is not None else "—"} / {f"{m.rexp:.2f}%" if m.rexp is not None else "—"}</div></div>
+    <div class="kpi"><div class="kpi-label">GOF / χ²</div><div class="kpi-val">{f"{m.gof:.3f}" if m.gof is not None else "—"} / {f"{m.chi2:.3f}" if m.chi2 is not None else "—"}</div></div>
+    <div class="kpi"><div class="kpi-label">Max Δ/σ</div><div class="kpi-val">{f"{m.max_shift_esd:.3f}" if m.max_shift_esd is not None else "—"}</div></div>
+    <div class="kpi"><div class="kpi-label">Сходимость</div><div class="kpi-val">{"Да" if conv_ok else "Нет"}</div></div>
+  </div>
+
+  <div class="plot-box">
+    <img src="data:image/png;base64,{img_b64}" alt="График уточнения Ритвельда">
+  </div>
+
+  <h2>1. Метаданные эксперимента и глобальные параметры</h2>
+  <div class="table-wrap">
+    <table>
+      <tbody>
+        <tr><th>Исходный файл и формат</th><td><span class="mono">{html.escape(ctx['source_file'])}</span> ({html.escape(ctx['source_format'])})</td><th>Излучение</th><td>{html.escape(_format_radiation_summary(rad))}</td></tr>
+        <tr><th>Диапазон 2θ</th><td>{result.limits[0]:.2f}° — {result.limits[1]:.2f}°</td><th>Исключённые области</th><td>{html.escape(excl_text)}</td></tr>
+        <tr><th>N_obs / N_vars</th><td>{m.n_obs} / {m.n_vars}</td><th>Damping</th><td class="mono">{result.damping:.2f}</td></tr>
+        <tr><th>Zero-shift (°)</th><td class="mono">{html.escape(_format_param_value(result.zero, 4))}</td><th>Sample disp. ({html.escape(result.sample_displacement_key)}, мкм)</th><td class="mono">{html.escape(_format_param_value(result.sample_displacement, 2))}</td></tr>
+        <tr><th>Transparency</th><td class="mono">{html.escape(_format_param_value(result.transparency, 4))}</td><th>Асимметрия SH/L</th><td class="mono">{html.escape(_format_param_value(result.sh_l, 4))}</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h2>2. Сводная таблица активных фаз (формат IUCr val(esd))</h2>
+  {phases_html}
+
+  <h2>3. Кристаллографическая таблица атомных параметров</h2>
+  {atoms_html}
+
+  <h2>4. Диагностика «Научного критика» и сильные корреляции</h2>
+  {issues_html}
+  {corr_html}
+
+  <h2>5. Журнал истории шагов</h2>
+  {history_html}
+</div>
+</body>
+</html>
+"""
+    payload = doc_html.encode("utf-8")
+    if output_path is not None:
+        out = Path(output_path)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_bytes(payload)
+    return payload
+
+
 def export_gpx_copy(session: RietveldSession, output_path: Path) -> Path:
     """Сохраняет и копирует актуальный файл проекта GSAS-II (.gpx) по указанному пути."""
     src_gpx = session.export_gpx_path()
@@ -831,8 +1378,9 @@ def export_article_bundle(
     two_theta_range: Optional[tuple[float, float]] = None,
     show_background: bool = True,
     show_metrics_box: bool = True,
+    issues: Optional[list[DiagnosticIssue]] = None,
 ) -> bytes:
-    """Собирает единый ZIP-архив «Пакет для статьи» (PNG, SVG, CSV, MD, TEX, GPX, CIF)."""
+    """Собирает единый ZIP-архив «Пакет для статьи» (PNG, SVG, CSV, MD, TEX, HTML отчёт, кривые, GPX, CIF)."""
     sample_name = (
         session.diffraction_data.sample_name
         if session.diffraction_data is not None
@@ -866,6 +1414,19 @@ def export_article_bundle(
     csv_bytes = export_summary_csv(rows)
     md_text = export_summary_markdown(rows)
     tex_text = export_summary_latex(rows)
+    fit_curves_bytes = export_fit_curves_csv(result)
+    report_md = export_analysis_report_markdown(session, result, issues=issues)
+    report_html = export_analysis_report_html(
+        session,
+        result,
+        issues=issues,
+        plot_png_bytes=png_bytes,
+        dpi=dpi,
+        style=style,
+        two_theta_range=two_theta_range,
+        show_background=show_background,
+        show_metrics_box=show_metrics_box,
+    )
 
     bundle_dir = session.session_dir / "_bundle_tmp"
     if bundle_dir.exists():
@@ -883,6 +1444,9 @@ def export_article_bundle(
             zf.writestr("summary.csv", csv_bytes)
             zf.writestr("summary.md", md_text.encode("utf-8"))
             zf.writestr("summary.tex", tex_text.encode("utf-8"))
+            zf.writestr("fit_curves.csv", fit_curves_bytes)
+            zf.writestr("report.md", report_md.encode("utf-8"))
+            zf.writestr("report.html", report_html)
             zf.write(gpx_file, arcname="project.gpx")
             for cif_path in cif_files.values():
                 zf.write(cif_path, arcname=cif_path.name)

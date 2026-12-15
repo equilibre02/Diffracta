@@ -43,3 +43,9 @@
 - [x] Добавить извлечение показателей сходимости МНК (`Max Δ/σ`, статус `converged`), структурных факторов по фазам ($R_F$, $R_F^2$), карточку `"max_shift_esd"` в `core/glossary.py` и диагностику `NOT_CONVERGED` в `core/diagnostics.py`.
 - [x] Исправить извлечение атомных ESD (`x, y, z, frac, U_iso`), добавить связанное групповое ограничение `Общий U_iso (Equiv)` через `gpx.add_EquivConstr`, а также экспорт атомных таблиц (`CSV`, `Markdown`, `LaTeX`) и включение `atoms_<phase>.*` в `ZIP`-пакет статьи.
 - [x] Вынести боковую панель в `ui/sidebar.py`, расширить парсер FullProf `.irf` поддержкой `NPROF=5` (TCH-проекция) и диагностикой TOF/`IRESO!=1`, а также адаптировать все тесты `tests/test_stage1..7.py` для единого прогона через `pytest`.
+
+## Этап 8. Полноценная поддержка `.dat`, выбор излучения и сводные отчёты
+- [x] Реализовать `parse_dat()` в `core/dron_parser.py` и интеграцию в `load_and_convert_diffraction_data()`: защита от бинарных `.dat`, фортрановские `D/d`, кириллические имена файлов с уникальным ASCII-хэшем (`spectrum_<6hex>`), диалекты ДРОН-8Т `.dat`, GSAS `BANK` (`CONST`/`FXYE`), FullProf `INS=0/1` (включая округлённый шаг как в `Li3V2(PO4)3.dat`), табличные 2/3-колоночные `.dat`, а также автоматический разворот убывающих углов.
+- [x] Добавить пресеты и ручной выбор рентгеновского излучения в `ui/sidebar.py` и параметр `radiation_override` в `RietveldSession.load_data()` с безопасным исключением подмешивания чужой $\lambda_2$ в `.instprm`.
+- [x] Реализовать `export_fit_curves_csv()`, `export_analysis_report_markdown()` и автономный печатный `export_analysis_report_html()` со встроенным `base64` PNG в `core/exporter.py`, включить их в `export_article_bundle()` (ZIP), Шаг 5 (`ui/sidebar.py`) и панель быстрого скачивания во вкладке «Результаты и фазы» (`ui/components.py`).
+- [x] Создать и пройти приёмочный тест `tests/test_stage8_dat_and_reports.py`, обновить документацию и подтвердить прохождение всего набора `pytest tests/`.

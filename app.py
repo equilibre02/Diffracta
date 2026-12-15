@@ -134,7 +134,7 @@ def main() -> None:
                         Загрузите экспериментальную дифрактограмму или откройте сохранённую сессию слева
                     </div>
                     <div style="font-size:0.86rem;color:var(--rp-muted);">
-                        Поддерживаются сырые файлы <b>.txt</b> дифрактометра ДРОН-8Т, стандартные <b>.xy / .xye</b> и приборные <b>.irf / .instprm</b>.<br>
+                        Поддерживаются сырые файлы <b>.txt</b> дифрактометра ДРОН-8Т, файлы <b>.dat</b> (FullProf, GSAS, табличные), <b>.xy / .xye</b> и приборные <b>.irf / .instprm</b>.<br>
                         Для быстрого старта нажмите <b>«⚡ Загрузить демо-образец ZIF-8 3.1»</b> на Шаге 1.
                     </div>
                 </div>
@@ -217,7 +217,7 @@ def main() -> None:
                 st.rerun()
 
     with tab_results:
-        render_results_and_phases_tab(sess, cur_res)
+        render_results_and_phases_tab(sess, cur_res, issues=issues)
 
     with tab_atoms:
         if sess.gpx is None:

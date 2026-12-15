@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import math
 import re
 from dataclasses import dataclass, field
@@ -36,6 +37,25 @@ DEFAULT_CU_KA_LAM1: float = 1.54056
 DEFAULT_CU_KA_LAM2: float = 1.54440
 DEFAULT_CU_KA_RATIO: float = 0.5
 
+# Пресеты рентгеновского излучения для выбора пользователем в UI
+RADIATION_PRESETS: dict[str, Optional["RadiationMetadata"]] = {
+    "auto": None,
+    "cu_ka": None,
+    "co_ka": None,
+    "fe_ka": None,
+    "mo_ka": None,
+    "cr_ka": None,
+}
+RADIATION_PRESET_LABELS: dict[str, str] = {
+    "auto": "Авто: из файла / .irf",
+    "cu_ka": "Cu Kα (1.5406 / 1.5444 Å)",
+    "co_ka": "Co Kα (1.78897 / 1.79285 Å)",
+    "fe_ka": "Fe Kα (1.93604 / 1.93998 Å)",
+    "mo_ka": "Mo Kα (0.70930 / 0.71359 Å)",
+    "cr_ka": "Cr Kα (2.28970 / 2.29361 Å)",
+    "manual": "Вручную (λ₁, λ₂, R)",
+}
+
 
 @dataclass
 class RadiationMetadata:
@@ -51,12 +71,24 @@ class RadiationMetadata:
         return self.lambda1 is not None
 
 
+RADIATION_PRESETS.update(
+    {
+        "auto": None,
+        "cu_ka": RadiationMetadata(lambda1=1.54060, lambda2=1.54440, ratio=0.5),
+        "co_ka": RadiationMetadata(lambda1=1.78897, lambda2=1.79285, ratio=0.5),
+        "fe_ka": RadiationMetadata(lambda1=1.93604, lambda2=1.93998, ratio=0.5),
+        "mo_ka": RadiationMetadata(lambda1=0.70930, lambda2=0.71359, ratio=0.5),
+        "cr_ka": RadiationMetadata(lambda1=2.28970, lambda2=2.29361, ratio=0.5),
+    }
+)
+
+
 @dataclass
 class DiffractionData:
     """Считанная порошковая дифрактограмма и метаданные."""
 
     source_path: Path
-    source_format: str  # "dron8t_txt", "xy", "xye"
+    source_format: str  # "dron8t_txt", "dron8t_dat", "dat_gsas_bank", "dat_fullprof_step", "dat_xy", "dat_xye", "xy", "xye"
     encoding: str
     two_theta: np.ndarray
     intensity: np.ndarray
@@ -201,16 +233,115 @@ def _format_instprm_float(value: float) -> str:
     return text
 
 
-def _parse_float(token: str) -> float:
-    """Парсит вещественное число с точкой или запятой в качестве разделителя."""
-    cleaned = token.strip().replace(",", ".")
+def _parse_fortran_float(token: str) -> float:
+    """Парсит вещественное число с точкой и опциональной фортрановской экспонентой D/d."""
+    cleaned = token.strip()
+    if "D" in cleaned or "d" in cleaned:
+        cleaned = re.sub(r"(?<=\d)[Dd](?=[+-]?\d)", "e", cleaned)
+        cleaned = re.sub(r"(?<=\.)[Dd](?=[+-]?\d)", "e", cleaned)
     return float(cleaned)
+
+
+def _parse_float(token: str) -> float:
+    """Парсит вещественное число с точкой/запятой и фортрановской экспонентой D/d."""
+    cleaned = token.strip().replace(",", ".")
+    return _parse_fortran_float(cleaned)
 
 
 def _sanitize_filename_stem(name: str) -> str:
     """Делает имя файла безопасным для Windows и ASCII-совместимым для GSAS-II."""
-    safe = re.sub(r"[^A-Za-z0-9._-]+", "_", name).strip("_")
-    return safe or "spectrum"
+    safe = re.sub(r"[^A-Za-z0-9._-]+", "_", name).strip("_.-")
+    if not safe or not re.search(r"[A-Za-z0-9]", safe):
+        digest = hashlib.sha1(name.encode("utf-8")).hexdigest()[:6]
+        return f"spectrum_{digest}"
+    return safe
+
+
+def _is_binary_bytes(raw: bytes, sample_size: int = 8192) -> bool:
+    """Определяет бинарные файлы по наличию NUL-байтов или высокой доле управляющих байт."""
+    sample = raw[:sample_size]
+    if not sample:
+        return False
+    if b"\x00" in sample:
+        return True
+    ctrl_count = sum(1 for b in sample if (b < 32 and b not in (9, 10, 12, 13)) or b == 127)
+    return ctrl_count > 0 and (ctrl_count / len(sample)) > 0.02
+
+
+def _strip_inline_comment(line: str) -> str:
+    """Удаляет комментарий после '!' или '#', не затрагивая ';' (разделитель колонок)."""
+    out = line
+    for marker in ("!", "#"):
+        if marker in out:
+            out = out.split(marker, 1)[0]
+    return out
+
+
+def _finalize_diffraction_arrays(
+    two_theta_arr: np.ndarray,
+    intensity_arr: np.ndarray,
+    esd_arr: Optional[np.ndarray],
+    path: Path,
+) -> tuple[np.ndarray, np.ndarray, Optional[np.ndarray]]:
+    """Проверяет массивы 2Theta/I/ESD и разворачивает их при строго убывающем порядке углов."""
+    if two_theta_arr.size < 2:
+        raise ValueError(f"Слишком мало точек данных ({two_theta_arr.size}) в файле: {path}")
+    if not np.all(np.isfinite(two_theta_arr)) or not np.all(np.isfinite(intensity_arr)):
+        raise ValueError(f"Обнаружены нечисловые значения (NaN/Inf) в файле: {path}")
+    if esd_arr is not None and not np.all(np.isfinite(esd_arr)):
+        raise ValueError(f"Обнаружены нечисловые значения ESD (NaN/Inf) в файле: {path}")
+
+    diffs = np.diff(two_theta_arr)
+    if np.all(diffs < 0):
+        two_theta_arr = two_theta_arr[::-1].copy()
+        intensity_arr = intensity_arr[::-1].copy()
+        if esd_arr is not None:
+            esd_arr = esd_arr[::-1].copy()
+    elif np.any(diffs <= 0):
+        raise ValueError(f"Значения 2Theta не строго возрастают в файле: {path}")
+
+    return two_theta_arr, intensity_arr, esd_arr
+
+
+def _extract_radiation_from_lines(lines: list[str]) -> RadiationMetadata:
+    """Извлекает опциональные длины волн (WAVE / Lambda1 / Lambda2 / R) из шапки файла."""
+    radiation = RadiationMetadata()
+    re_lam1 = re.compile(r"^Lambda1\s*[=:]\s*([+-]?\d+(?:[.,]\d+)?(?:[eEdD][+-]?\d+)?)", re.IGNORECASE)
+    re_lam2 = re.compile(r"^Lambda2\s*[=:]\s*([+-]?\d+(?:[.,]\d+)?(?:[eEdD][+-]?\d+)?)", re.IGNORECASE)
+    re_lamm = re.compile(r"^Lambdam\s*[=:]\s*([+-]?\d+(?:[.,]\d+)?(?:[eEdD][+-]?\d+)?)", re.IGNORECASE)
+    re_ratio = re.compile(r"^R\s*[=:]\s*([+-]?\d+(?:[.,]\d+)?(?:[eEdD][+-]?\d+)?)", re.IGNORECASE)
+
+    for raw_line in lines:
+        cleaned = raw_line.strip().lstrip("!#;' \t")
+        if not cleaned:
+            continue
+        upper = cleaned.upper()
+        if upper.startswith("WAVE"):
+            tokens = cleaned.split()[1:]
+            nums: list[float] = []
+            for tok in tokens:
+                try:
+                    nums.append(_parse_float(tok))
+                except ValueError:
+                    break
+            if len(nums) >= 1 and 0.1 < nums[0] < 10.0:
+                radiation.lambda1 = nums[0]
+            if len(nums) >= 2 and 0.1 < nums[1] < 10.0:
+                radiation.lambda2 = nums[1]
+            if len(nums) >= 3 and 0.0 <= nums[2] <= 2.0:
+                radiation.ratio = nums[2]
+            continue
+
+        if m := re_lam1.match(cleaned):
+            radiation.lambda1 = _parse_float(m.group(1))
+        elif m := re_lam2.match(cleaned):
+            radiation.lambda2 = _parse_float(m.group(1))
+        elif m := re_lamm.match(cleaned):
+            radiation.lambdam = _parse_float(m.group(1))
+        elif m := re_ratio.match(cleaned):
+            radiation.ratio = _parse_float(m.group(1))
+
+    return radiation
 
 
 def read_text_auto_encoding(file_path: Path) -> tuple[str, str]:
@@ -248,14 +379,40 @@ def _split_numeric_row(line: str) -> Optional[list[float]]:
         try:
             return [_parse_float(tok) for tok in tokens]
         except ValueError:
-            return None
+            pass
 
-    # Если токенов 1, возможно это CSV вида '5.0000,409.35' или '5.0000,409.35,20.23'
-    if len(tokens) == 1 and "," in stripped:
+    # CSV вида '5.0000,409.35', '10.0, 250.5' или '5.0000,1.25D+02,20.23'
+    # Не трогаем одиночный токен с русской запятой вида '24696,26' без точек/пробелов.
+    if "," in stripped:
         csv_tokens = [tok.strip() for tok in stripped.split(",") if tok.strip()]
-        if len(csv_tokens) in (2, 3):
+        has_dot_or_spaced_csv = any("." in tok for tok in csv_tokens) or re.search(r",\s+", stripped) is not None
+        if len(csv_tokens) in (2, 3) and has_dot_or_spaced_csv:
             try:
-                return [float(tok) for tok in csv_tokens]
+                return [_parse_fortran_float(tok) for tok in csv_tokens]
+            except ValueError:
+                return None
+
+    return None
+
+
+def _parse_line_floats_general(line: str) -> Optional[list[float]]:
+    """Разбирает строку в произвольное число float (для FullProf INS=0, GSAS BANK, XYE)."""
+    stripped = _strip_inline_comment(line).strip()
+    if not stripped:
+        return None
+
+    tokens = re.split(r"[\s;]+", stripped)
+    try:
+        return [_parse_float(tok) for tok in tokens]
+    except ValueError:
+        pass
+
+    if "," in stripped:
+        csv_tokens = [tok.strip() for tok in stripped.split(",") if tok.strip()]
+        has_dot_or_spaced_csv = any("." in tok for tok in csv_tokens) or re.search(r",\s+", stripped) is not None
+        if len(csv_tokens) >= 2 and has_dot_or_spaced_csv:
+            try:
+                return [_parse_fortran_float(tok) for tok in csv_tokens]
             except ValueError:
                 return None
 
@@ -423,10 +580,7 @@ def parse_xy_xye(file_path: Path) -> DiffractionData:
     has_esd = len(esd_list) == len(two_theta_list)
     esd = np.asarray(esd_list, dtype=np.float64) if has_esd else None
 
-    if not np.all(np.isfinite(two_theta)) or not np.all(np.isfinite(intensity)):
-        raise ValueError(f"Обнаружены нечисловые значения (NaN/Inf) в файле: {path}")
-    if np.any(np.diff(two_theta) <= 0):
-        raise ValueError(f"Значения 2Theta не строго возрастают в файле: {path}")
+    two_theta, intensity, esd = _finalize_diffraction_arrays(two_theta, intensity, esd, path)
 
     return DiffractionData(
         source_path=path,
@@ -435,6 +589,298 @@ def parse_xy_xye(file_path: Path) -> DiffractionData:
         two_theta=two_theta,
         intensity=intensity,
         esd=esd,
+    )
+
+
+def _parse_dat_gsas_bank(
+    lines: list[str],
+    bank_idx: int,
+    path: Path,
+    encoding: str,
+) -> DiffractionData:
+    """Парсит диалект GSAS BANK (CONST STD/ESD и FXYE) с переводом сантиградусов в градусы."""
+    bank_line = lines[bank_idx].strip()
+    tokens = bank_line.split()
+    upper_tokens = [tok.upper() for tok in tokens]
+
+    n_chan = 0
+    if len(tokens) >= 3:
+        try:
+            n_chan = int(float(tokens[2]))
+        except ValueError:
+            n_chan = 0
+
+    radiation = _extract_radiation_from_lines(lines[:bank_idx])
+
+    data_lines: list[str] = []
+    for raw_line in lines[bank_idx + 1 :]:
+        stripped = raw_line.strip()
+        if not stripped:
+            continue
+        if re.match(r"^BANK\b", stripped, re.IGNORECASE):
+            break
+        if stripped[0] in ("#", "!", "'", ";"):
+            continue
+        data_lines.append(stripped)
+
+    if "FXYE" in upper_tokens:
+        tth_list: list[float] = []
+        int_list: list[float] = []
+        esd_list: list[float] = []
+        for dline in data_lines:
+            nums = _parse_line_floats_general(dline)
+            if not nums or len(nums) < 3:
+                raise ValueError(f"Некорректная строка FXYE в GSAS .dat ({path.name}): {dline!r}")
+            tth_list.append(nums[0] / 100.0)
+            int_list.append(nums[1])
+            esd_list.append(nums[2])
+        if n_chan > 0 and len(tth_list) > n_chan:
+            tth_list = tth_list[:n_chan]
+            int_list = int_list[:n_chan]
+            esd_list = esd_list[:n_chan]
+        two_theta, intensity, esd = _finalize_diffraction_arrays(
+            np.asarray(tth_list, dtype=np.float64),
+            np.asarray(int_list, dtype=np.float64),
+            np.asarray(esd_list, dtype=np.float64),
+            path,
+        )
+        return DiffractionData(
+            source_path=path,
+            source_format="dat_gsas_bank",
+            encoding=encoding,
+            two_theta=two_theta,
+            intensity=intensity,
+            esd=esd,
+            sample_name=path.stem,
+            radiation=radiation,
+        )
+
+    if "CONST" in upper_tokens:
+        c_idx = upper_tokens.index("CONST")
+        if len(tokens) <= c_idx + 2:
+            raise ValueError(f"Недостаточно параметров CONST в строке BANK файла {path.name}: {bank_line!r}")
+        start_cdeg = _parse_float(tokens[c_idx + 1])
+        step_cdeg = _parse_float(tokens[c_idx + 2])
+        tail_tokens = upper_tokens[c_idx + 1 :]
+        is_esd = "ESD" in tail_tokens
+
+        flat_vals: list[float] = []
+        for dline in data_lines:
+            nums = _parse_line_floats_general(dline)
+            if nums is None:
+                raise ValueError(f"Некорректная строка данных GSAS BANK в {path.name}: {dline!r}")
+            flat_vals.extend(nums)
+
+        if is_esd:
+            if n_chan > 0 and len(flat_vals) >= 2 * n_chan:
+                flat_vals = flat_vals[: 2 * n_chan]
+            if len(flat_vals) < 4 or len(flat_vals) % 2 != 0:
+                raise ValueError(f"Нечетное или недостаточное число значений ESD в {path.name}: {len(flat_vals)}")
+            intensity_arr = np.asarray(flat_vals[0::2], dtype=np.float64)
+            esd_arr: Optional[np.ndarray] = np.asarray(flat_vals[1::2], dtype=np.float64)
+        else:
+            if n_chan > 0 and len(flat_vals) >= n_chan:
+                flat_vals = flat_vals[:n_chan]
+            intensity_arr = np.asarray(flat_vals, dtype=np.float64)
+            esd_arr = None
+
+        t0_deg = start_cdeg / 100.0
+        step_deg = step_cdeg / 100.0
+        two_theta_arr = t0_deg + np.arange(intensity_arr.size, dtype=np.float64) * step_deg
+        two_theta, intensity, esd = _finalize_diffraction_arrays(two_theta_arr, intensity_arr, esd_arr, path)
+        return DiffractionData(
+            source_path=path,
+            source_format="dat_gsas_bank",
+            encoding=encoding,
+            two_theta=two_theta,
+            intensity=intensity,
+            esd=esd,
+            sample_name=path.stem,
+            radiation=radiation,
+        )
+
+    raise ValueError(
+        f"Неподдерживаемый режим GSAS BANK в {path.name}: {bank_line!r}. Поддерживаются CONST и FXYE."
+    )
+
+
+def parse_dat(file_path: Path) -> DiffractionData:
+    """Парсит порошковые файлы .dat во всех распространённых диалектах PXRD.
+
+    Поддерживаемые диалекты:
+    - ДРОН-8Т с расширением `.dat` (`dron8t_dat`);
+    - GSAS `BANK ... CONST / FXYE` (`dat_gsas_bank`);
+    - FullProf step-scan `INS=0` / `INS=1` (`dat_fullprof_step`);
+    - Табличный 2- или 3-колоночный `2theta I [esd]` (`dat_xy` / `dat_xye`).
+    """
+    path = Path(file_path)
+    if not path.exists():
+        raise FileNotFoundError(f"Файл дифрактограммы не найден: {path}")
+
+    raw = path.read_bytes()
+    if _is_binary_bytes(raw):
+        raise ValueError(
+            f"Файл {path.name!r} является бинарным (.dat) и не содержит текстовых табличных данных PXRD. "
+            "Экспортируйте дифрактограмму в текстовый формат (.xy, .xye, ASCII .dat или .txt ДРОН-8Т)."
+        )
+
+    text, encoding = read_text_auto_encoding(path)
+
+    # Диалект 1: сырой текстовый экспорт ДРОН-8Т с расширением .dat
+    if _is_dron8t_text(text):
+        data = parse_dron_txt(path)
+        data.source_format = "dron8t_dat"
+        if not data.sample_name:
+            data.sample_name = path.stem
+        return data
+
+    lines = text.splitlines()
+
+    # Диалект 2: GSAS BANK ... в первых непустых строках
+    nonempty_seen = 0
+    for idx, raw_line in enumerate(lines):
+        stripped = raw_line.strip()
+        if not stripped:
+            continue
+        nonempty_seen += 1
+        if re.match(r"^BANK\b", stripped, re.IGNORECASE):
+            return _parse_dat_gsas_bank(lines, idx, path, encoding)
+        if nonempty_seen >= 60:
+            break
+
+    # Предварительно выделяем шапку и все числовые строки (диалекты 3 и 4)
+    header_lines: list[str] = []
+    numeric_rows: list[tuple[int, list[float], str]] = []
+    in_c_comment = False
+
+    for line_no, raw_line in enumerate(lines, start=1):
+        stripped = raw_line.strip()
+        if not stripped:
+            continue
+        if in_c_comment:
+            if "*/" in stripped:
+                in_c_comment = False
+            continue
+        if stripped.startswith("/*"):
+            if "*/" not in stripped:
+                in_c_comment = True
+            continue
+        if stripped[0] in ("#", "!", "'", ";"):
+            header_lines.append(stripped)
+            continue
+
+        row = _parse_line_floats_general(stripped)
+        if row is None:
+            if not numeric_rows:
+                header_lines.append(stripped)
+                continue
+            raise ValueError(
+                f"Некорректная строка #{line_no} в файле {path.name}: {stripped!r}"
+            )
+        numeric_rows.append((line_no, row, stripped))
+
+    if len(numeric_rows) < 2:
+        raise ValueError(f"Не найдено достаточное число числовых точек ({len(numeric_rows)}) в файле: {path}")
+
+    radiation = _extract_radiation_from_lines(header_lines)
+    first_row = numeric_rows[0][1]
+
+    # Проверка кандидата в FullProf step-scan (INS=0 / INS=1): (t_start, step_hdr, t_end)
+    is_step_candidate = (
+        len(first_row) == 3
+        and 0.0 < first_row[1] < 2.0
+        and first_row[2] > first_row[0]
+        and -10.0 <= first_row[0] <= 180.0
+        and first_row[2] <= 180.0
+    )
+
+    is_monotonic_3col_xye = False
+    if is_step_candidate and all(len(r[1]) == 3 for r in numeric_rows):
+        first_col = np.asarray([r[1][0] for r in numeric_rows], dtype=np.float64)
+        col_diffs = np.diff(first_col)
+        if np.all(col_diffs > 0) or np.all(col_diffs < 0):
+            is_monotonic_3col_xye = True
+
+    if is_step_candidate and not is_monotonic_3col_xye:
+        t_start, step_hdr, t_end = float(first_row[0]), float(first_row[1]), float(first_row[2])
+        values: list[float] = []
+        for _, r_vals, _ in numeric_rows[1:]:
+            values.extend(r_vals)
+        if len(values) < 2:
+            raise ValueError(f"Слишком мало значений интенсивности ({len(values)}) в step-scan файле: {path}")
+
+        n_expected = int(round((t_end - t_start) / step_hdr)) + 1
+        esd_arr: Optional[np.ndarray] = None
+        if len(values) >= 4 and len(values) % 2 == 0 and n_expected >= 2:
+            half = len(values) // 2
+            if (
+                abs(half - n_expected) / max(n_expected, 1) <= 0.02
+                and abs(len(values) - n_expected) / max(n_expected, 1) > 0.2
+            ):
+                intensity_arr = np.asarray(values[0::2], dtype=np.float64)
+                esd_arr = np.asarray(values[1::2], dtype=np.float64)
+            else:
+                intensity_arr = np.asarray(values, dtype=np.float64)
+        else:
+            intensity_arr = np.asarray(values, dtype=np.float64)
+
+        n_pts = int(intensity_arr.size)
+        step_span = (t_end - t_start) / max(n_pts - 1, 1)
+        end_from_step = t_start + (n_pts - 1) * step_hdr
+        if abs(step_span - step_hdr) / step_hdr <= 0.02:
+            two_theta_arr = np.linspace(t_start, t_end, n_pts, dtype=np.float64)
+        elif abs(end_from_step - t_end) > 0.05 * (t_end - t_start):
+            two_theta_arr = t_start + np.arange(n_pts, dtype=np.float64) * step_hdr
+        else:
+            two_theta_arr = np.linspace(t_start, t_end, n_pts, dtype=np.float64)
+
+        two_theta, intensity, esd = _finalize_diffraction_arrays(two_theta_arr, intensity_arr, esd_arr, path)
+        return DiffractionData(
+            source_path=path,
+            source_format="dat_fullprof_step",
+            encoding=encoding,
+            two_theta=two_theta,
+            intensity=intensity,
+            esd=esd,
+            sample_name=path.stem,
+            radiation=radiation,
+        )
+
+    # Диалект 4: табличный 2- или 3-колоночный .dat
+    two_theta_list: list[float] = []
+    intensity_list: list[float] = []
+    esd_list: list[float] = []
+    for line_no, r_vals, raw_str in numeric_rows:
+        if len(r_vals) not in (2, 3):
+            raise ValueError(
+                f"Ожидалось 2 или 3 числовых столбца в строке #{line_no} файла {path.name}, "
+                f"получено {len(r_vals)}: {raw_str!r}"
+            )
+        two_theta_list.append(r_vals[0])
+        intensity_list.append(r_vals[1])
+        if len(r_vals) == 3:
+            esd_list.append(r_vals[2])
+
+    has_esd = len(esd_list) == len(two_theta_list)
+    if esd_list and not has_esd:
+        raise ValueError(
+            f"Непостоянное число столбцов (2 и 3) в табличном файле {path.name}."
+        )
+
+    two_theta_arr = np.asarray(two_theta_list, dtype=np.float64)
+    intensity_arr = np.asarray(intensity_list, dtype=np.float64)
+    esd_arr = np.asarray(esd_list, dtype=np.float64) if has_esd else None
+    two_theta, intensity, esd = _finalize_diffraction_arrays(two_theta_arr, intensity_arr, esd_arr, path)
+
+    return DiffractionData(
+        source_path=path,
+        source_format="dat_xye" if has_esd else "dat_xy",
+        encoding=encoding,
+        two_theta=two_theta,
+        intensity=intensity,
+        esd=esd,
+        sample_name=path.stem,
+        radiation=radiation,
     )
 
 
@@ -492,7 +938,7 @@ def load_and_convert_diffraction_data(
     workspace_dir: Path = DEFAULT_WORKSPACE_DIR,
     output_name: Optional[str] = None,
 ) -> DiffractionData:
-    """Универсальная точка входа: читает .txt (ДРОН-8Т), .xy или .xye и сохраняет .xye в workspace/."""
+    """Универсальная точка входа: читает .txt (ДРОН-8Т), .dat, .xy или .xye и сохраняет .xye в workspace/."""
     path = Path(file_path)
     if not path.exists():
         raise FileNotFoundError(f"Файл дифрактограммы не найден: {path}")
@@ -504,11 +950,13 @@ def load_and_convert_diffraction_data(
             data = parse_dron_txt(path)
         else:
             data = parse_xy_xye(path)
+    elif suffix == ".dat":
+        data = parse_dat(path)
     elif suffix in (".xy", ".xye"):
         data = parse_xy_xye(path)
     else:
         raise ValueError(
-            f"Неподдерживаемый формат файла {path.suffix!r}. Ожидаются .txt (ДРОН-8Т), .xy или .xye."
+            f"Неподдерживаемый формат файла {path.suffix!r}. Ожидаются .txt, .dat, .xy или .xye."
         )
 
     save_as_xye(data, workspace_dir=workspace_dir, output_name=output_name)
@@ -775,19 +1223,24 @@ def convert_irf_to_instprm(
     """
     irf = parse_fullprof_irf(irf_path)
 
-    # Приоритет длин волн: экспериментальный .txt > приборный .irf
+    # Приоритет длин волн: экспериментальный .txt / radiation_override > приборный .irf
     if radiation_override is not None and radiation_override.lambda1 is not None:
         lam1 = radiation_override.lambda1
-        lam2 = (
-            radiation_override.lambda2
-            if radiation_override.lambda2 is not None
-            else irf.lambda2
-        )
-        ratio = (
-            radiation_override.ratio
-            if radiation_override.ratio is not None
-            else (irf.ratio if irf.ratio is not None else 0.5)
-        )
+        if radiation_override.lambda2 is not None and radiation_override.lambda2 > 0:
+            lam2 = radiation_override.lambda2
+        elif irf.lambda2 is not None and abs(irf.lambda1 - lam1) < 0.02:
+            lam2 = irf.lambda2
+        else:
+            lam2 = None
+
+        if lam2 is None:
+            ratio = None
+        else:
+            ratio = (
+                radiation_override.ratio
+                if radiation_override.ratio is not None
+                else (irf.ratio if irf.ratio is not None else 0.5)
+            )
         wavelength_source = "experiment"
     else:
         lam1 = irf.lambda1
@@ -970,22 +1423,29 @@ def create_default_instprm(
             )
             return result.instprm
 
-    lam1 = (
-        radiation_override.lambda1
-        if (radiation_override and radiation_override.lambda1 is not None)
-        else DEFAULT_CU_KA_LAM1
-    )
-    lam2 = (
-        radiation_override.lambda2
-        if (radiation_override and radiation_override.lambda2 is not None)
-        else DEFAULT_CU_KA_LAM2
-    )
-    ratio = (
-        radiation_override.ratio
-        if (radiation_override and radiation_override.ratio is not None)
-        else DEFAULT_CU_KA_RATIO
-    )
-    source = "experiment" if (radiation_override and radiation_override.lambda1) else "default"
+    if radiation_override and radiation_override.lambda1 is not None:
+        lam1 = radiation_override.lambda1
+        if radiation_override.lambda2 is not None and radiation_override.lambda2 > 0:
+            lam2 = radiation_override.lambda2
+        elif abs(DEFAULT_CU_KA_LAM1 - lam1) < 0.02:
+            lam2 = DEFAULT_CU_KA_LAM2
+        else:
+            lam2 = None
+
+        if lam2 is None:
+            ratio = None
+        else:
+            ratio = (
+                radiation_override.ratio
+                if radiation_override.ratio is not None
+                else DEFAULT_CU_KA_RATIO
+            )
+        source = "experiment"
+    else:
+        lam1 = DEFAULT_CU_KA_LAM1
+        lam2 = DEFAULT_CU_KA_LAM2
+        ratio = DEFAULT_CU_KA_RATIO
+        source = "default"
 
     workspace = Path(workspace_dir)
     workspace.mkdir(parents=True, exist_ok=True)
