@@ -92,12 +92,15 @@ def init_state() -> None:
         st.session_state["rp_export_cache"] = None
     if "rp_quick_report_cache" not in st.session_state:
         st.session_state["rp_quick_report_cache"] = None
+    if "rp_peaks_cache" not in st.session_state:
+        st.session_state["rp_peaks_cache"] = None
 
 
 def bump_state_version() -> None:
     st.session_state["rp_state_version"] += 1
     st.session_state["rp_export_cache"] = None
     st.session_state["rp_quick_report_cache"] = None
+    st.session_state["rp_peaks_cache"] = None
 
 
 def _save_uploaded_file(uploaded_file: Any, target_dir: Path) -> Path:

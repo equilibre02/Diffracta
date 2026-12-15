@@ -19,6 +19,7 @@ from enum import Enum
 from typing import Any, Iterable, Optional
 
 from core.gsas_engine import EIGHT_PI_SQ, AtomInfo, RefinementResult
+from core.phase_analysis import analyze_reflection_texture
 
 # Легкие элементы, координаты которых опасно свободно уточнять на лабораторном Cu/Mo/Co XRD
 LIGHT_ELEMENTS: frozenset[str] = frozenset({"H", "D", "LI", "BE", "B", "C", "N", "O", "F"})
@@ -574,6 +575,58 @@ class RietveldCritic:
                         ),
                     )
                 )
+            elif ph.march_dollase.refined and abs(md_val - 1.0) > 0.08:
+                habit = (
+                    "пластинчатый (чешуйчатый) габитус кристаллитов"
+                    if md_val < 1.0
+                    else "игольчатый или столбчатый габитус кристаллитов"
+                )
+                issues.append(
+                    DiagnosticIssue(
+                        severity=DiagnosticSeverity.INFO,
+                        code="TEXTURE_DETECTED_HINT",
+                        title=f"Выраженная текстура по оси {ph.march_dollase_hkl} ({ph.name})",
+                        explanation=(
+                            f"Уточненный коэффициент March–Dollase для фазы «{ph.name}» составил {md_val:.3f} "
+                            f"(заметное отклонение от изотропного значения 1.0), что указывает на {habit} "
+                            f"с преимущественной ориентацией вдоль {ph.march_dollase_hkl}."
+                        ),
+                        recommendation=(
+                            "Оцените физичность морфологии кристаллитов и при необходимости сравните "
+                            "отношения Fo²/Fc² соседних рефлексов (h k l) во вкладке «Фазовый скрининг и текстура»."
+                        ),
+                    )
+                )
+            elif (
+                current.mode == "rietveld"
+                and not ph.march_dollase.refined
+                and abs(md_val - 1.0) <= 0.08
+                and ph.reflections
+            ):
+                tex_report = analyze_reflection_texture(ph.reflections)
+                if tex_report.texture_suspected:
+                    axes_str = (
+                        ", ".join(str(ax) for ax in tex_report.candidate_axes[:3])
+                        if tex_report.candidate_axes
+                        else "сильнейшим рефлексам"
+                    )
+                    issues.append(
+                        DiagnosticIssue(
+                            severity=DiagnosticSeverity.INFO,
+                            code="TEXTURE_DETECTED_HINT",
+                            title=f"Признаки текстуры (разброс Fo²/Fc² = {tex_report.spread_factor:.1f}×, {ph.name})",
+                            explanation=(
+                                f"Для фазы «{ph.name}» отношение наблюдаемых и расчетных интенсивностей "
+                                f"Fo²/Fc² по сильным рефлексам меняется в {tex_report.spread_factor:.1f} раз "
+                                f"при выключенной поправке March–Dollase. Это характерно для преимущественной "
+                                "ориентации кристаллитов (либо неучтенных дефектов/замещения в структуре)."
+                            ),
+                            recommendation=(
+                                f"Откройте вкладку «Фазовый скрининг и текстура» для анализа Fo²/Fc² "
+                                f"и при наличии признаков текстуры проверьте March–Dollase для осей {axes_str}."
+                            ),
+                        )
+                    )
 
         # 5. Расшифровка сильных корреляций из ковариационной матрицы
         for corr in current.high_correlations:

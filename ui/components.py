@@ -25,6 +25,7 @@ from core.exporter import (
 )
 from core.glossary import GLOSSARY, GlossaryEntry, get_glossary_entry
 from core.gsas_engine import EIGHT_PI_SQ, RefinementResult, RietveldSession
+from core.phase_analysis import ExperimentalPeak, analyze_reflection_texture, export_peaks_csv
 from ui.styles import get_status_meta, severity_badge_html
 
 
@@ -638,6 +639,199 @@ def render_results_and_phases_tab(
         key="dl_quick_fit_curves_csv",
         width="stretch",
     )
+
+
+def render_phase_screening_and_texture_tab(
+    session: RietveldSession,
+    result: Optional[RefinementResult],
+    peaks: list[ExperimentalPeak],
+    state_version: int = 0,
+) -> bool:
+    """Рендерит вкладку поиска пиков эксперимента (2θ/d/I_rel) и диагностики текстуры (Fo²/Fc²).
+
+    Возвращает True, если пользователь применил ось [h k l] для March–Dollase.
+    """
+    if session.diffraction_data is None:
+        st.info(
+            "Загрузите экспериментальную дифрактограмму на Шаге 1, чтобы выполнить поиск пиков "
+            "и проверить покрытие подключёнными фазами."
+        )
+        return False
+
+    col_peaks, col_tex = st.columns([0.52, 0.48], gap="medium")
+
+    with col_peaks:
+        st.markdown("**Поиск пиков эксперимента и фазовый скрининг**")
+        c_p1, c_p2, c_p3 = st.columns([0.34, 0.34, 0.32], vertical_alignment="bottom")
+        with c_p1:
+            st.number_input(
+                "Порог пиков (σ)",
+                min_value=2.0,
+                max_value=20.0,
+                value=float(st.session_state.get("pk_prom_sigma", 5.0)),
+                step=0.5,
+                format="%.1f",
+                key="pk_prom_sigma",
+            )
+        with c_p2:
+            st.number_input(
+                "Окно сопост. (°)",
+                min_value=0.05,
+                max_value=1.0,
+                value=float(st.session_state.get("pk_match_tol", 0.25)),
+                step=0.05,
+                format="%.2f",
+                key="pk_match_tol",
+            )
+        with c_p3:
+            only_unindexed = st.checkbox(
+                "Только непокрытые",
+                value=False,
+                key="pk_only_unindexed",
+            )
+
+        n_total = len(peaks)
+        n_unidx = sum(1 for p in peaks if p.unindexed)
+        n_cov = n_total - n_unidx
+        st.caption(
+            f"Найдено пиков: `{n_total}` · Покрыто фазами: `{n_cov}` · Не индексировано: `{n_unidx}`"
+        )
+
+        shown_peaks = [p for p in peaks if p.unindexed] if only_unindexed else peaks
+        if shown_peaks:
+            df_peaks = pd.DataFrame(
+                [
+                    {
+                        "2θ (°)": round(p.two_theta, 3),
+                        "d (Å)": round(p.d_spacing, 4),
+                        "I_rel (%)": round(p.rel_intensity_pct, 1),
+                        "I_obs": round(p.intensity, 1),
+                        "Фазы": ", ".join(p.matched_phases) if p.matched_phases else "—",
+                        "Статус": "Не индексирован" if p.unindexed else "Покрыт",
+                    }
+                    for p in shown_peaks
+                ]
+            )
+            st.dataframe(df_peaks, width="stretch", hide_index=True, height=340)
+        else:
+            st.info(
+                "Нет непокрытых пиков в текущем окне допуска."
+                if only_unindexed and n_total > 0
+                else "Значимые пики при текущем пороге σ не найдены."
+            )
+
+        st.download_button(
+            "📥 Скачать peaks.csv",
+            data=export_peaks_csv(peaks),
+            file_name="peaks.csv",
+            mime="text/csv",
+            key="dl_peaks_csv",
+            disabled=(len(peaks) == 0),
+        )
+
+    with col_tex:
+        st.markdown("**Диагностика текстуры по рефлексам (h k l)**")
+        if result is None:
+            st.info(
+                "Выполните хотя бы один шаг уточнения, чтобы сравнить экспериментальные и расчётные "
+                "интенсивности Fo² и Fc² и подобрать ось March–Dollase."
+            )
+            return False
+
+        active_phases = [ph for ph in result.phases.values() if ph.active]
+        if not active_phases:
+            st.info("В текущем проекте нет активных кристаллических фаз.")
+            return False
+
+        if len(active_phases) == 1:
+            sel_ph = active_phases[0]
+        else:
+            sel_name = st.selectbox(
+                "Фаза для анализа рефлексов",
+                options=[ph.name for ph in active_phases],
+                key=f"sel_tex_phase_v{state_version}",
+            )
+            sel_ph = next(ph for ph in active_phases if ph.name == sel_name)
+
+        tex = analyze_reflection_texture(sel_ph.reflections, top_n=25)
+        if not tex.strongest_reflections:
+            st.info(
+                f"Для фазы «{sel_ph.name}» отсутствуют значения Fo²/Fc² "
+                "(в режиме Le Bail расчётные структурные факторы Fc² не вычисляются)."
+            )
+            return False
+
+        st.caption(
+            f"Медиана Fo²/Fc² = `{tex.median_ratio:.3f}` · "
+            f"Разброс (max/min) = `{tex.spread_factor:.2f}×` · "
+            f"Текущая March–Dollase: `{sel_ph.march_dollase_hkl}` (`MD = {sel_ph.march_dollase.value:.3f}`)"
+        )
+        if tex.texture_suspected and not sel_ph.march_dollase.refined:
+            st.warning(
+                f"Обнаружен выраженный разброс Fo²/Fc² ({tex.spread_factor:.1f}×). "
+                "Проверьте усиленные/ослабленные рефлексы и рассмотрите включение March–Dollase."
+            )
+
+        df_tex = pd.DataFrame(
+            [
+                {
+                    "(h k l)": r.hkl_str,
+                    "2θ (°)": round(r.two_theta, 3),
+                    "d (Å)": round(r.d_spacing, 4),
+                    "Кратн.": r.mult,
+                    "Fo²": round(r.f_obs_sq, 1),
+                    "Fc²": round(r.f_calc_sq, 1),
+                    "Fo²/Fc² (норм.)": round(r.norm_ratio, 3),
+                }
+                for r in tex.strongest_reflections
+            ]
+        )
+        st.dataframe(df_tex, width="stretch", hide_index=True, height=280)
+
+        with st.expander("Наиболее усиленные и ослабленные рефлексы", expanded=False):
+            c_enh, c_sup = st.columns(2)
+            with c_enh:
+                st.caption("Усиленные (норм. Fo²/Fc² > 1)")
+                for r in tex.top_enhanced[:5]:
+                    st.text(f"{r.hkl_str:12s} 2θ={r.two_theta:5.2f}°  ×{r.norm_ratio:.2f}")
+            with c_sup:
+                st.caption("Ослабленные (норм. Fo²/Fc² < 1)")
+                for r in tex.top_suppressed[:5]:
+                    st.text(f"{r.hkl_str:12s} 2θ={r.two_theta:5.2f}°  ×{r.norm_ratio:.2f}")
+
+        axes_options: list[tuple[int, int, int]] = []
+        seen_ax: set[tuple[int, int, int]] = set()
+        for ax in tex.candidate_axes + [
+            (r.h, r.k, r.l) for r in tex.strongest_reflections[:6]
+        ]:
+            if ax != (0, 0, 0) and ax not in seen_ax:
+                seen_ax.add(ax)
+                axes_options.append(ax)
+
+        if axes_options:
+            c_ax, c_btn = st.columns([0.46, 0.54], vertical_alignment="bottom")
+            with c_ax:
+                chosen_axis = st.selectbox(
+                    "Ось [h k l] для March–Dollase",
+                    options=axes_options,
+                    format_func=lambda ax: f"[{ax[0]} {ax[1]} {ax[2]}]",
+                    key=f"sel_md_axis_{sel_ph.name}_v{state_version}",
+                )
+            with c_btn:
+                if st.button(
+                    f"Применить ось [{chosen_axis[0]} {chosen_axis[1]} {chosen_axis[2]}] для March–Dollase",
+                    key=f"btn_apply_md_axis_{sel_ph.name}_v{state_version}",
+                    type="secondary",
+                    width="stretch",
+                ):
+                    session.set_preferred_orientation(
+                        phase_name=sel_ph.name,
+                        refine=True,
+                        hkl=chosen_axis,
+                    )
+                    return True
+
+    return False
 
 
 def render_history_and_glossary_tab(session: Optional[RietveldSession]) -> Optional[int]:

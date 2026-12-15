@@ -176,7 +176,7 @@ class BackgroundPeakInfo:
 
 @dataclass
 class BraggReflection:
-    """Брэгговский рефлекс фазы для штрихов hkl на графике."""
+    """Брэгговский рефлекс фазы для штрихов hkl на графике и анализа текстуры."""
 
     h: int
     k: int
@@ -184,6 +184,8 @@ class BraggReflection:
     mult: int
     d_spacing: float
     two_theta: float
+    f_obs_sq: Optional[float] = None
+    f_calc_sq: Optional[float] = None
 
 
 @dataclass
@@ -1929,24 +1931,126 @@ class RietveldSession:
         if ref_list is None or len(ref_list) == 0:
             return []
 
+        im = 1 if entry.get("Super") else 0
         lo, hi = limits
         reflections: list[BraggReflection] = []
         for row in ref_list:
-            tth = float(row[5])
+            tth = float(row[5 + im])
             if not np.isfinite(tth) or tth < lo or tth > hi:
                 continue
+            f_obs_sq = (
+                float(row[8 + im])
+                if len(row) > 8 + im and np.isfinite(row[8 + im])
+                else None
+            )
+            f_calc_sq = (
+                float(row[9 + im])
+                if len(row) > 9 + im and np.isfinite(row[9 + im])
+                else None
+            )
             reflections.append(
                 BraggReflection(
                     h=int(round(float(row[0]))),
                     k=int(round(float(row[1]))),
                     l=int(round(float(row[2]))),
-                    mult=int(round(float(row[3]))),
-                    d_spacing=float(row[4]),
+                    mult=abs(int(round(float(row[3 + im])))),
+                    d_spacing=float(row[4 + im]),
                     two_theta=tth,
+                    f_obs_sq=f_obs_sq,
+                    f_calc_sq=f_calc_sq,
                 )
             )
         reflections.sort(key=lambda r: r.two_theta)
         return reflections
+
+    def preview_phase_reflections(
+        self,
+        limits: Optional[tuple[float, float]] = None,
+        active_only: bool = True,
+    ) -> dict[str, list[BraggReflection]]:
+        """Рассчитывает допустимые штрихи Брэгга hkl, d, 2θ для фаз ДО запуска уточнения.
+
+        Не изменяет модель .gpx, не сохраняет файл и не создаёт шаг в истории Undo.
+        """
+        self._require_project()
+        if limits is not None:
+            lo, hi = float(limits[0]), float(limits[1])
+        else:
+            lo = float(self.hist.Limits("lower"))
+            hi = float(self.hist.Limits("upper"))
+
+        inst = self.hist.InstrumentParameters
+        rad = self.get_radiation_info()
+        lam1 = rad.get("lambda1")
+        if lam1 is None or lam1 <= 0:
+            return {}
+
+        zero_entry = inst.get("Zero")
+        zero_val = float(zero_entry[1]) if zero_entry is not None else 0.0
+
+        from GSASII import GSASIIlattice as G2lat
+        from GSASII import GSASIIspc as G2spc
+
+        tth_max_eff = min(max(hi + 1.5, 5.0), 178.0)
+        dmin = float(lam1) / (2.0 * math.sin(math.radians(tth_max_eff / 2.0)))
+
+        out: dict[str, list[BraggReflection]] = {}
+        for phase in self.gpx.phases():
+            hap = phase.data.get("Histograms", {}).get(self.hist.name, {})
+            if active_only and not hap.get("Use", True):
+                continue
+
+            general = phase.data.get("General", {})
+            cell_raw = general.get("Cell")
+            sg_data = general.get("SGData")
+            if not cell_raw or not sg_data or len(cell_raw) < 7:
+                out[phase.name] = []
+                continue
+
+            cell_params = [float(v) for v in cell_raw[1:7]]
+            a_tensor = G2lat.cell2A(cell_params)
+            hkls = G2lat.GenHLaue(dmin, sg_data, a_tensor)
+
+            reflections: list[BraggReflection] = []
+            for row in hkls:
+                h_i = int(round(float(row[0])))
+                k_i = int(round(float(row[1])))
+                l_i = int(round(float(row[2])))
+                d_val = float(row[3])
+                if d_val <= 0.0 or not math.isfinite(d_val):
+                    continue
+
+                ext, mul, _, _ = G2spc.GenHKLf([h_i, k_i, l_i], sg_data)
+                if ext:
+                    continue
+                mult = int(mul) * 2
+
+                pos = float("nan")
+                try:
+                    pos = float(G2lat.Dsp2pos(inst, d_val))
+                except Exception:
+                    pos = float("nan")
+                if not math.isfinite(pos):
+                    s = float(lam1) / (2.0 * d_val)
+                    if 0.0 < s < 1.0:
+                        pos = float(2.0 * math.degrees(math.arcsin(s)) + zero_val)
+
+                if math.isfinite(pos) and lo <= pos <= hi:
+                    reflections.append(
+                        BraggReflection(
+                            h=h_i,
+                            k=k_i,
+                            l=l_i,
+                            mult=mult,
+                            d_spacing=d_val,
+                            two_theta=pos,
+                        )
+                    )
+
+            reflections.sort(key=lambda r: r.two_theta)
+            out[phase.name] = reflections
+
+        return out
 
     def _compute_weight_fractions_pct(self, active_phases: list[Any]) -> dict[str, tuple[float, float]]:
         """Возвращает словарь {phase_name: (wt_pct, wt_esd_pct)}."""

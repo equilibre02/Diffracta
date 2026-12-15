@@ -30,11 +30,13 @@ st.set_page_config(
 )
 
 from core.gsas_engine import RefinementResult, RietveldSession
+from core.phase_analysis import ExperimentalPeak, detect_experimental_peaks
 from ui.components import (
     render_atoms_editor,
     render_diagnostics_panel,
     render_history_and_glossary_tab,
     render_kpi_row,
+    render_phase_screening_and_texture_tab,
     render_results_and_phases_tab,
 )
 from ui.plots import SCALE_LABELS, build_diffraction_figure, build_raw_diffraction_figure
@@ -143,7 +145,54 @@ def main() -> None:
             )
         else:
             cur_limits = (float(sess.hist.Limits("lower")), float(sess.hist.Limits("upper")))
-            c_title, c_seg, c_bkg = st.columns([0.52, 0.36, 0.12], vertical_alignment="center")
+            live_excl = sess.get_excluded_regions() if sess.gpx is not None else []
+            preview_refls = (
+                sess.preview_phase_reflections(limits=cur_limits, active_only=True)
+                if cur_res is None and sess.gpx is not None and phase_names
+                else {}
+            )
+            active_refls_map = (
+                {ph.name: ph.reflections for ph in cur_res.phases.values() if ph.active}
+                if cur_res is not None
+                else preview_refls
+            )
+
+            pk_sigma = float(st.session_state.get("pk_prom_sigma", 5.0))
+            pk_tol = float(st.session_state.get("pk_match_tol", 0.25))
+            rad_info = sess.get_radiation_info() if sess.gpx is not None else {}
+            lam1_val = (
+                rad_info.get("lambda1")
+                or (sess.diffraction_data.radiation.lambda1 if sess.diffraction_data.radiation else None)
+                or 1.54056
+            )
+            peaks_cache_key = (
+                sess.session_name,
+                v,
+                int(cur_res.step_id) if cur_res is not None else -1,
+                round(cur_limits[0], 3),
+                round(cur_limits[1], 3),
+                tuple((round(lo, 3), round(hi, 3)) for lo, hi in live_excl),
+                tuple(sorted((k, len(rlist)) for k, rlist in active_refls_map.items())),
+                round(pk_sigma, 2),
+                round(pk_tol, 3),
+            )
+            pk_cache = st.session_state.get("rp_peaks_cache")
+            if isinstance(pk_cache, dict) and pk_cache.get("key") == peaks_cache_key:
+                exp_peaks: list[ExperimentalPeak] = pk_cache["peaks"]
+            else:
+                exp_peaks = detect_experimental_peaks(
+                    two_theta=sess.diffraction_data.two_theta,
+                    intensity=sess.diffraction_data.intensity,
+                    lambda1=float(lam1_val),
+                    limits=cur_limits,
+                    excluded_regions=live_excl,
+                    prominence_sigma=pk_sigma,
+                    phase_reflections=active_refls_map or None,
+                    match_tol_deg=pk_tol,
+                )
+                st.session_state["rp_peaks_cache"] = {"key": peaks_cache_key, "peaks": exp_peaks}
+
+            c_title, c_seg, c_bkg, c_unidx = st.columns([0.42, 0.30, 0.10, 0.18], vertical_alignment="center")
             with c_title:
                 st.markdown(
                     f"""
@@ -166,9 +215,11 @@ def main() -> None:
                     or "linear"
                 )
             with c_bkg:
-                show_bkg_line = st.checkbox("Фон", value=True, key="plot_show_bkg")
+                show_bkg_line = st.checkbox("Фон", value=True, key="plot_show_bkg", disabled=(cur_res is None))
+            with c_unidx:
+                show_unindexed = st.checkbox("Непокрытые пики", value=False, key="plot_show_unindexed")
 
-            live_excl = sess.get_excluded_regions() if sess.gpx is not None else []
+            unindexed_to_plot = [p for p in exp_peaks if p.unindexed] if show_unindexed else None
             if cur_res is not None:
                 fig = build_diffraction_figure(
                     result=cur_res,
@@ -176,6 +227,7 @@ def main() -> None:
                     show_background=show_bkg_line,
                     theme=cur_theme,
                     excluded_regions=live_excl,
+                    unindexed_peaks=unindexed_to_plot,
                 )
             else:
                 fig = build_raw_diffraction_figure(
@@ -184,6 +236,8 @@ def main() -> None:
                     intensity_scale=scale_choice,
                     theme=cur_theme,
                     excluded_regions=live_excl,
+                    phase_reflections=preview_refls or None,
+                    unindexed_peaks=unindexed_to_plot,
                 )
 
             st.plotly_chart(
@@ -193,16 +247,20 @@ def main() -> None:
                 config={"displaylogo": False, "scrollZoom": True},
             )
 
-    # Нижние 4 вкладки рабочего пространства (Pill Tabs со счетчиками)
+    # Нижние вкладки рабочего пространства (Pill Tabs со счетчиками)
     st.markdown("<div style='height: 0.75rem;'></div>", unsafe_allow_html=True)
     n_issues = len(issues)
     n_phases = len(phase_names)
     n_hist = len(sess.get_history()) if sess.gpx is not None else 0
+    if sess.diffraction_data is None:
+        exp_peaks = []
+    n_unidx = sum(1 for p in exp_peaks if p.unindexed)
 
-    tab_critic, tab_results, tab_atoms, tab_history = st.tabs(
+    tab_critic, tab_results, tab_screening, tab_atoms, tab_history = st.tabs(
         [
             f"Научный критик · {n_issues}" if n_issues > 0 else "Научный критик",
             f"Результаты и фазы · {n_phases}" if n_phases > 0 else "Результаты и фазы",
+            f"Фазовый скрининг и текстура · {n_unidx}" if n_unidx > 0 else "Фазовый скрининг и текстура",
             "Атомы (Ритвельд)",
             f"История и Справочник · {n_hist}" if n_hist > 0 else "История и Справочник",
         ]
@@ -218,6 +276,11 @@ def main() -> None:
 
     with tab_results:
         render_results_and_phases_tab(sess, cur_res, issues=issues)
+
+    with tab_screening:
+        if render_phase_screening_and_texture_tab(sess, cur_res, peaks=exp_peaks, state_version=v):
+            bump_state_version()
+            st.rerun()
 
     with tab_atoms:
         if sess.gpx is None:

@@ -49,3 +49,9 @@
 - [x] Добавить пресеты и ручной выбор рентгеновского излучения в `ui/sidebar.py` и параметр `radiation_override` в `RietveldSession.load_data()` с безопасным исключением подмешивания чужой $\lambda_2$ в `.instprm`.
 - [x] Реализовать `export_fit_curves_csv()`, `export_analysis_report_markdown()` и автономный печатный `export_analysis_report_html()` со встроенным `base64` PNG в `core/exporter.py`, включить их в `export_article_bundle()` (ZIP), Шаг 5 (`ui/sidebar.py`) и панель быстрого скачивания во вкладке «Результаты и фазы» (`ui/components.py`).
 - [x] Создать и пройти приёмочный тест `tests/test_stage8_dat_and_reports.py`, обновить документацию и подтвердить прохождение всего набора `pytest tests/`.
+
+## Этап 9. Фазовый скрининг, предпросмотр штрихов `.cif` и диагностика текстуры
+- [x] Реализовать `core/phase_analysis.py`: робастный поиск экспериментальных пиков `detect_experimental_peaks()` (устойчивый к высокому флуоресцентному фону ~25 000 имп.), сопоставление со штрихами активных фаз, экспорт `export_peaks_csv()` и анализ текстуры `analyze_reflection_texture()` по отношениям $F_o^2 / F_c^2$.
+- [x] Расширить `core/gsas_engine.py`: добавить `f_obs_sq`/`f_calc_sq` в `BraggReflection` (извлечение реальных столбцов `RefList` GSAS-II) и метод `preview_phase_reflections()` на базе `GSASIIlattice`/`GSASIIspc` без мутации модели и истории Undo.
+- [x] Интегрировать в `core/diagnostics.py`, `ui/plots.py`, `ui/components.py` и `app.py`: подсказка `TEXTURE_DETECTED_HINT`, штрихи Брэгга на графике до запуска уточнения, подсветка «Непокрытые пики» и новая вкладка «Фазовый скрининг и текстура» с быстрым выбором оси `[h k l]` для `March–Dollase`.
+- [x] Создать и пройти приёмочный тест `tests/test_stage9_phase_and_texture.py`, обновить документацию и подтвердить прохождение всего набора `pytest tests/`.

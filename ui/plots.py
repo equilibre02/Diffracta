@@ -9,7 +9,8 @@ import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 
 from core.dron_parser import DiffractionData
-from core.gsas_engine import RefinementResult
+from core.gsas_engine import BraggReflection, RefinementResult
+from core.phase_analysis import ExperimentalPeak
 
 # Палитры штрихов Брэгга по фазам для светлой и тёмной тем
 PHASE_TICK_COLORS_BY_THEME: dict[str, tuple[str, ...]] = {
@@ -84,6 +85,96 @@ def _yaxis_title(intensity_scale: str) -> str:
     return "Интенсивность (имп.)"
 
 
+def _add_bragg_ticks_traces(
+    fig: go.Figure,
+    phase_items: list[tuple[str, list[BraggReflection]]],
+    tick_colors: tuple[str, ...],
+    row: int = 2,
+    col: int = 1,
+) -> tuple[list[float], list[str]]:
+    """Добавляет цветные штрихи Брэгга по фазам на указанный сабплот."""
+    y_tick_vals: list[float] = []
+    y_tick_labels: list[str] = []
+    total = len(phase_items)
+
+    for idx, (ph_name, refls) in enumerate(phase_items):
+        color = tick_colors[idx % len(tick_colors)]
+        y_level = float(total - idx)
+        y_tick_vals.append(y_level)
+        y_tick_labels.append(ph_name)
+
+        if refls:
+            rx = [r.two_theta for r in refls]
+            ry = [y_level] * len(refls)
+            rcustom = [[ph_name, r.h, r.k, r.l, r.d_spacing] for r in refls]
+            fig.add_trace(
+                go.Scattergl(
+                    x=rx,
+                    y=ry,
+                    customdata=rcustom,
+                    mode="markers",
+                    name=f"hkl: {ph_name}",
+                    marker={
+                        "symbol": "line-ns-open",
+                        "size": 10,
+                        "line": {"width": 1.4, "color": color},
+                        "color": color,
+                    },
+                    hovertemplate=(
+                        "<b>%{customdata[0]}</b> | (%{customdata[1]} %{customdata[2]} %{customdata[3]})"
+                        "<br>2θ = %{x:.3f}° | d = %{customdata[4]:.4f} Å<extra></extra>"
+                    ),
+                ),
+                row=row,
+                col=col,
+            )
+
+    return y_tick_vals, y_tick_labels
+
+
+def _add_unindexed_peaks_trace(
+    fig: go.Figure,
+    unindexed_peaks: Optional[list[ExperimentalPeak]],
+    scale_key: str,
+    theme_key: str,
+    row: Optional[int] = None,
+    col: Optional[int] = None,
+) -> None:
+    """Подсвечивает непокрытые активными фазами пики эксперимента."""
+    if not unindexed_peaks:
+        return
+
+    px = np.asarray([p.two_theta for p in unindexed_peaks], dtype=np.float64)
+    raw_y = np.asarray([p.intensity for p in unindexed_peaks], dtype=np.float64)
+    py = _transform_intensity(raw_y, scale_key)
+    pcustom = [[float(p.intensity), float(p.d_spacing), float(p.rel_intensity_pct)] for p in unindexed_peaks]
+    marker_color = "#F59E0B" if theme_key == "dark" else "#D97706"
+    edge_color = "#18181B" if theme_key == "dark" else "#FFFFFF"
+
+    trace = go.Scattergl(
+        x=px,
+        y=py,
+        customdata=pcustom,
+        mode="markers",
+        name="Непокрытые пики",
+        marker={
+            "symbol": "triangle-down",
+            "size": 9,
+            "color": marker_color,
+            "line": {"width": 1.0, "color": edge_color},
+        },
+        hovertemplate=(
+            "<b>Неиндексированный пик</b>"
+            "<br>2θ = %{x:.3f}° | d = %{customdata[1]:.4f} Å"
+            "<br>I = %{customdata[0]:.1f} имп. (I_rel = %{customdata[2]:.1f}%)<extra></extra>"
+        ),
+    )
+    if row is not None and col is not None:
+        fig.add_trace(trace, row=row, col=col)
+    else:
+        fig.add_trace(trace)
+
+
 def build_diffraction_figure(
     result: RefinementResult,
     intensity_scale: str = "linear",
@@ -91,6 +182,7 @@ def build_diffraction_figure(
     height: int = 590,
     theme: str = "dark",
     excluded_regions: Optional[list[tuple[float, float]]] = None,
+    unindexed_peaks: Optional[list[ExperimentalPeak]] = None,
 ) -> go.Figure:
     """Строит синхронизированный интерактивный график Ритвельда / Ле Беля.
 
@@ -168,43 +260,18 @@ def build_diffraction_figure(
             col=1,
         )
 
+    _add_unindexed_peaks_trace(fig, unindexed_peaks, scale_key, t_key, row=1, col=1)
+
     # 2. Полоса штрихов Брэгга hkl отдельно для каждой активной фазы
     active_phases = [ph for ph in result.phases.values() if ph.active]
     n_phases = max(len(active_phases), 1)
-    y_tick_vals: list[float] = []
-    y_tick_labels: list[str] = []
-
-    for idx, ph in enumerate(active_phases):
-        color = tick_colors[idx % len(tick_colors)]
-        y_level = float(len(active_phases) - idx)
-        y_tick_vals.append(y_level)
-        y_tick_labels.append(ph.name)
-
-        if ph.reflections:
-            rx = [r.two_theta for r in ph.reflections]
-            ry = [y_level] * len(ph.reflections)
-            rcustom = [[ph.name, r.h, r.k, r.l, r.d_spacing] for r in ph.reflections]
-            fig.add_trace(
-                go.Scattergl(
-                    x=rx,
-                    y=ry,
-                    customdata=rcustom,
-                    mode="markers",
-                    name=f"hkl: {ph.name}",
-                    marker={
-                        "symbol": "line-ns-open",
-                        "size": 10,
-                        "line": {"width": 1.4, "color": color},
-                        "color": color,
-                    },
-                    hovertemplate=(
-                        "<b>%{customdata[0]}</b> | (%{customdata[1]} %{customdata[2]} %{customdata[3]})"
-                        "<br>2θ = %{x:.3f}° | d = %{customdata[4]:.4f} Å<extra></extra>"
-                    ),
-                ),
-                row=2,
-                col=1,
-            )
+    y_tick_vals, y_tick_labels = _add_bragg_ticks_traces(
+        fig,
+        [(ph.name, ph.reflections) for ph in active_phases],
+        tick_colors,
+        row=2,
+        col=1,
+    )
 
     # 3. Нижняя панель: разностная кривая Y_obs - Y_calc + нулевая линия
     fig.add_hline(
@@ -342,6 +409,8 @@ def build_raw_diffraction_figure(
     height: int = 470,
     theme: str = "dark",
     excluded_regions: Optional[list[tuple[float, float]]] = None,
+    phase_reflections: Optional[dict[str, list[BraggReflection]]] = None,
+    unindexed_peaks: Optional[list[ExperimentalPeak]] = None,
 ) -> go.Figure:
     """Строит интерактивный график сырой дифрактограммы до запуска уточнения."""
     scale_key = intensity_scale.strip().lower()
@@ -350,10 +419,122 @@ def build_raw_diffraction_figure(
 
     t_key = "light" if theme == "light" else "dark"
     pal = PLOT_PALETTES[t_key]
+    tick_colors = PHASE_TICK_COLORS_BY_THEME[t_key]
 
     tth = np.asarray(data.two_theta, dtype=np.float64)
     y_raw = np.asarray(data.intensity, dtype=np.float64)
     y_vals = _transform_intensity(y_raw, scale_key)
+    phase_items = list(phase_reflections.items()) if phase_reflections else []
+
+    if phase_items:
+        n_phases = len(phase_items)
+        tick_frac = min(0.28, 0.11 + 0.03 * n_phases)
+        fig = make_subplots(
+            rows=2,
+            cols=1,
+            shared_xaxes=True,
+            vertical_spacing=0.02,
+            row_heights=[1.0 - tick_frac, tick_frac],
+        )
+        fig.add_trace(
+            go.Scattergl(
+                x=tth,
+                y=y_vals,
+                customdata=y_raw,
+                mode="lines",
+                name=data.sample_name or data.source_path.stem,
+                line={"color": pal["obs_marker"], "width": 1.35},
+                hovertemplate="2θ = %{x:.4f}°<br>I = %{customdata:.1f} имп.<extra></extra>",
+            ),
+            row=1,
+            col=1,
+        )
+        _add_unindexed_peaks_trace(fig, unindexed_peaks, scale_key, t_key, row=1, col=1)
+        y_tick_vals, y_tick_labels = _add_bragg_ticks_traces(fig, phase_items, tick_colors, row=2, col=1)
+
+        if limits is not None:
+            lo_lim, hi_lim = float(limits[0]), float(limits[1])
+            x_min, x_max = float(tth[0]), float(tth[-1])
+            if lo_lim > x_min:
+                fig.add_vrect(x0=x_min, x1=lo_lim, fillcolor=pal["crop_fill"], line_width=0, row=1, col=1)
+            if hi_lim < x_max:
+                fig.add_vrect(x0=hi_lim, x1=x_max, fillcolor=pal["crop_fill"], line_width=0, row=1, col=1)
+
+        for ex_lo, ex_hi in (excluded_regions or []):
+            fig.add_vrect(
+                x0=float(ex_lo),
+                x1=float(ex_hi),
+                fillcolor=pal["excluded_fill"],
+                line_width=1,
+                line_color=pal["excluded_line"],
+                annotation_text="Исключено",
+                annotation_position="top left",
+                annotation_font={"size": 10, "color": pal["calc_line"]},
+                row=1,
+                col=1,
+            )
+
+        lo_x, hi_x = float(tth[0]), float(tth[-1])
+        fig.update_layout(
+            height=height,
+            template=pal["template"],
+            paper_bgcolor=pal["paper_bg"],
+            plot_bgcolor=pal["plot_bg"],
+            margin={"l": 64, "r": 18, "t": 44, "b": 46},
+            font={
+                "family": 'Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif',
+                "size": 12,
+                "color": pal["text"],
+            },
+            showlegend=True,
+            legend={
+                "orientation": "h",
+                "yanchor": "bottom",
+                "y": 1.01,
+                "xanchor": "left",
+                "x": 0.0,
+                "bgcolor": pal["legend_bg"],
+                "font": {"size": 11, "color": pal["text"]},
+            },
+            hovermode="closest",
+            dragmode="zoom",
+        )
+        fig.update_yaxes(
+            title_text=_yaxis_title(scale_key),
+            type="log" if scale_key == "log" else "linear",
+            showgrid=True,
+            gridcolor=pal["grid"],
+            gridwidth=1,
+            linecolor=pal["axis_line"],
+            tickfont={"color": pal["tick_text"]},
+            title_font={"color": pal["text"]},
+            row=1,
+            col=1,
+        )
+        fig.update_yaxes(
+            range=[0.4, n_phases + 0.6],
+            tickmode="array" if y_tick_vals else "auto",
+            tickvals=y_tick_vals,
+            ticktext=y_tick_labels,
+            showgrid=False,
+            zeroline=False,
+            linecolor=pal["axis_line"],
+            tickfont={"size": 10, "color": pal["tick_text"]},
+            row=2,
+            col=1,
+        )
+        fig.update_xaxes(range=[lo_x, hi_x], showgrid=False, linecolor=pal["axis_line"], row=1, col=1)
+        fig.update_xaxes(
+            title_text="2θ (°)",
+            range=[lo_x, hi_x],
+            showgrid=False,
+            linecolor=pal["axis_line"],
+            tickfont={"color": pal["tick_text"]},
+            title_font={"color": pal["text"]},
+            row=2,
+            col=1,
+        )
+        return fig
 
     fig = go.Figure()
     fig.add_trace(
@@ -367,6 +548,7 @@ def build_raw_diffraction_figure(
             hovertemplate="2θ = %{x:.4f}°<br>I = %{customdata:.1f} имп.<extra></extra>",
         )
     )
+    _add_unindexed_peaks_trace(fig, unindexed_peaks, scale_key, t_key)
 
     if limits is not None:
         lo, hi = float(limits[0]), float(limits[1])
@@ -399,7 +581,16 @@ def build_raw_diffraction_figure(
             "size": 12,
             "color": pal["text"],
         },
-        showlegend=False,
+        showlegend=bool(unindexed_peaks),
+        legend={
+            "orientation": "h",
+            "yanchor": "bottom",
+            "y": 1.01,
+            "xanchor": "left",
+            "x": 0.0,
+            "bgcolor": pal["legend_bg"],
+            "font": {"size": 11, "color": pal["text"]},
+        } if unindexed_peaks else None,
         dragmode="zoom",
     )
     fig.update_xaxes(
