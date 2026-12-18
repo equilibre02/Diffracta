@@ -59,10 +59,9 @@ echo   2. Conda-среда "rietveld_app" в miniforge3 / miniconda3 / anaconda3
 echo      (каталоги %%USERPROFILE%%, %%LOCALAPPDATA%%, C:\, C:\ProgramData\).
 echo.
 echo Как исправить:
-echo   - Если вы переносите готовую сборку: распакуйте портативный архив среды
-echo     в папку "env" рядом с run.bat.
-echo   - Если устанавливаете с нуля: выполните в Miniforge/Conda Prompt:
-echo       conda env create -f environment.yml
+echo   - Без установки Python: скачайте готовый архив Diffracta-v1.0.0-Windows-Portable.zip
+echo     из GitHub Releases и распакуйте его в папку без кириллицы (например, D:\Diffracta\).
+echo   - Из исходников: запустите install.bat (создаст среду rietveld_app из environment.yml).
 echo.
 pause
 exit /b 1

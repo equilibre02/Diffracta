@@ -1462,6 +1462,11 @@ a[data-testid="stLinkButton"] {{
     font-weight: 500 !important;
 }}
 
+a[data-testid="stLinkButton"] p,
+a[data-testid="stLinkButton"] span {{
+    color: var(--rp-text) !important;
+}}
+
 a[data-testid="stLinkButton"]:hover {{
     background-color: var(--rp-surface-hover) !important;
     border-color: var(--rp-accent) !important;

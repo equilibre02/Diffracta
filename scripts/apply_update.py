@@ -238,12 +238,56 @@ def _ignore_pycache(_directory: str, entries: list[str]) -> set[str]:
     return {e for e in entries if e == "__pycache__" or e.endswith((".pyc", ".pyo"))}
 
 
+_BACKUP_STAMP_RE: re.Pattern[str] = re.compile(r"_(\d{8}_\d{6}(?:_\d{6})?)$")
+
+
+def _backup_sort_key(backup_dir: Path) -> tuple[float, float, str]:
+    """Возвращает хронологический ключ сортировки резервной копии (старые -> новые)."""
+    meta_ts: Optional[float] = None
+    meta_path = backup_dir / "backup_meta.json"
+    if meta_path.is_file():
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            created_raw = meta.get("created_at") if isinstance(meta, dict) else None
+            if isinstance(created_raw, str) and created_raw.strip():
+                meta_ts = datetime.fromisoformat(created_raw.strip()).timestamp()
+        except Exception:
+            meta_ts = None
+
+    name_ts: Optional[float] = None
+    match = _BACKUP_STAMP_RE.search(backup_dir.name)
+    if match:
+        stamp_str = match.group(1)
+        fmt = "%Y%m%d_%H%M%S_%f" if len(stamp_str) > 15 else "%Y%m%d_%H%M%S"
+        try:
+            name_ts = datetime.strptime(stamp_str, fmt).timestamp()
+        except Exception:
+            name_ts = None
+
+    try:
+        mtime = float(backup_dir.stat().st_mtime)
+    except OSError:
+        mtime = 0.0
+
+    if meta_ts is not None and name_ts is not None:
+        primary_ts = max(meta_ts, name_ts) if abs(meta_ts - name_ts) < 2.0 else meta_ts
+    elif meta_ts is not None:
+        primary_ts = meta_ts
+    elif name_ts is not None:
+        primary_ts = name_ts
+    else:
+        primary_ts = mtime
+
+    secondary_ts = name_ts if name_ts is not None else mtime
+    return (primary_ts, secondary_ts, backup_dir.name)
+
+
 def _list_backups(target_dir: Path) -> list[Path]:
     backup_root = Path(target_dir) / BACKUP_DIR_NAME
     if not backup_root.exists():
         return []
     dirs = [p for p in backup_root.iterdir() if p.is_dir()]
-    return sorted(dirs, key=lambda p: p.name)
+    return sorted(dirs, key=_backup_sort_key)
 
 
 def prune_old_backups(target_dir: Path, keep: int = MAX_BACKUPS) -> None:
@@ -286,7 +330,7 @@ def create_backup(target_dir: Path, old_version: str) -> Path:
 
     meta = {
         "old_version": old_version,
-        "created_at": datetime.now().isoformat(timespec="seconds"),
+        "created_at": datetime.now().isoformat(timespec="microseconds"),
         "backed_files": backed_files,
         "backed_dirs": backed_dirs,
     }

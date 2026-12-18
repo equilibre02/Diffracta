@@ -23,8 +23,10 @@ from __future__ import annotations
 import io
 import json
 import os
+import subprocess
 import sys
 import tempfile
+import time
 import urllib.error
 import urllib.request
 import zipfile
@@ -356,6 +358,68 @@ def _check_cli_updater_e2e() -> None:
         assert ok_after, f"После автоотката self-check должен проходить: {err_after}"
         _assert_protected_untouched(install_dir, protected)
         print("  OK | При синтаксической ошибке в новом app.py выполнен автоматический откат к v1.0.0.")
+
+        # 3.6 Хронологический порядок бэкапов и ротация MAX_BACKUPS=3 (1.0.0 -> 1.2.0 -> 1.10.0 -> 1.11.0)
+        chrono_dir = tmp / "Diffracta_Chrono"
+        chrono_protected = _make_mock_install(chrono_dir, version="1.0.0", env_schema=1)
+        for next_ver in ("1.2.0", "1.10.0", "1.11.0", "1.12.0"):
+            z_next = _build_update_zip(tmp / f"Diffracta-v{next_ver}-AppCode.zip", version=next_ver)
+            time.sleep(0.02)
+            rc_step = apply_update_mod.main(
+                [
+                    "--zip", str(z_next),
+                    "--target-dir", str(chrono_dir),
+                    "--python", sys.executable,
+                    "--yes",
+                ]
+            )
+            assert rc_step == 0
+        assert apply_update_mod.read_version_metadata(chrono_dir) == ("1.12.0", 1)
+        kept_backups = apply_update_mod._list_backups(chrono_dir)
+        assert len(kept_backups) == apply_update_mod.MAX_BACKUPS, (
+            f"Ожидалось {apply_update_mod.MAX_BACKUPS} бэкапов, получено {[p.name for p in kept_backups]}"
+        )
+        # Самый старый бэкап (v1.0.0) должен быть удалён ротацией, а самым новым должен быть v1.11.0
+        assert not any(p.name.startswith("v1.0.0_") for p in kept_backups)
+        assert kept_backups[0].name.startswith("v1.2.0_")
+        assert kept_backups[-1].name.startswith("v1.11.0_")
+
+        # Отдельный тест строго на переходе 1.0.0 -> 1.2.0 -> 1.10.0: --rollback обязан вернуть 1.2.0 (а не 1.0.0!)
+        lex_dir = tmp / "Diffracta_LexOrder"
+        _make_mock_install(lex_dir, version="1.0.0", env_schema=1)
+        for next_ver in ("1.2.0", "1.10.0"):
+            z_lex = _build_update_zip(tmp / f"Diffracta-lex-v{next_ver}.zip", version=next_ver)
+            time.sleep(0.02)
+            assert apply_update_mod.main(
+                ["--zip", str(z_lex), "--target-dir", str(lex_dir), "--python", sys.executable, "--yes"]
+            ) == 0
+        assert apply_update_mod.read_version_metadata(lex_dir) == ("1.10.0", 1)
+        assert apply_update_mod.main(
+            ["--rollback", "--target-dir", str(lex_dir), "--python", sys.executable]
+        ) == 0
+        assert apply_update_mod.read_version_metadata(lex_dir) == ("1.2.0", 1), (
+            "Откат после 1.0.0 -> 1.2.0 -> 1.10.0 должен вернуть именно 1.2.0!"
+        )
+        _assert_protected_untouched(chrono_dir, chrono_protected)
+        print("  OK | Хронологическая сортировка бэкапов (1.0.0 -> 1.2.0 -> 1.10.0) и ротация MAX_BACKUPS=3 проверены.")
+
+        # 3.7 Реальный запуск cmd /c update.bat --check-only (Windows)
+        if os.name == "nt":
+            env_bat = os.environ.copy()
+            env_bat["DIFFRACTA_GITHUB_REPO"] = ""
+            proc_bat = subprocess.run(
+                ["cmd", "/c", str(PROJECT_ROOT / "update.bat"), "--check-only"],
+                cwd=str(PROJECT_ROOT),
+                env=env_bat,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=60,
+            )
+            assert proc_bat.returncode == 0, f"update.bat --check-only завершился с {proc_bat.returncode}: {proc_bat.stdout}\n{proc_bat.stderr}"
+            assert "[Diffracta]" in proc_bat.stdout
+            print("  OK | Реальный запуск cmd /c update.bat --check-only отработал чисто (код 0).")
 
 
 def _check_ui_update_indicator() -> None:

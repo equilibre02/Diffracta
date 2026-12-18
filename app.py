@@ -168,6 +168,14 @@ def main() -> None:
                     ):
                         st.session_state["rp_update_info"] = check_for_updates()
                         st.rerun()
+                    cur_upd = st.session_state.get("rp_update_info")
+                    if isinstance(cur_upd, UpdateCheckResult):
+                        if cur_upd.status == "up_to_date":
+                            st.caption("Установлена актуальная версия")
+                        elif cur_upd.status == "offline":
+                            st.caption("Нет связи с GitHub")
+                        elif cur_upd.status == "update_available" and cur_upd.latest_version:
+                            st.caption(f"Доступна v{cur_upd.latest_version}")
 
     # Отображение реальных ошибок GSAS-II без заглушек
     last_err = st.session_state.get("rp_last_error")
