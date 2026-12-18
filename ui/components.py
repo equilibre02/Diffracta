@@ -21,6 +21,7 @@ from core.exporter import (
     export_analysis_report_html,
     export_fit_curves_csv,
     export_summary_csv,
+    format_scientific_html,
     format_val_esd,
 )
 from core.glossary import GLOSSARY, GlossaryEntry, get_glossary_entry
@@ -31,12 +32,23 @@ from ui.styles import get_status_meta, severity_badge_html
 
 def _render_glossary_card_body(entry: GlossaryEntry) -> None:
     """Рендерит все 4 научных поля карточки параметра внутри popover или раскрытия."""
-    st.markdown(f"**{entry.title}**")
-    st.caption(f"Обозначение: `{entry.symbol}` · Шаг: {entry.stage}")
-    st.markdown(f"**Физический смысл:** {entry.physics}")
-    st.markdown(f"**Как увидеть на графике:** {entry.visual_cue}")
-    st.markdown(f"**Когда включать:** {entry.when_to_refine}")
-    st.markdown(f"**Риски и корреляции:** {entry.risks_and_correlations}")
+    st.markdown(
+        f"""
+        <div class="rp-glossary-card">
+            <div style="font-weight:650;font-size:0.95rem;color:var(--rp-text);margin-bottom:0.2rem;">
+                {format_scientific_html(entry.title)}
+            </div>
+            <div style="font-size:0.78rem;color:var(--rp-muted);margin-bottom:0.55rem;">
+                Обозначение: <code class="rp-mono">{format_scientific_html(entry.symbol)}</code> · Шаг: {html.escape(entry.stage)}
+            </div>
+            <p style="margin:0 0 0.42rem 0;line-height:1.5;"><strong>Физический смысл:</strong> {format_scientific_html(entry.physics)}</p>
+            <p style="margin:0 0 0.42rem 0;line-height:1.5;"><strong>Как увидеть на графике:</strong> {format_scientific_html(entry.visual_cue)}</p>
+            <p style="margin:0 0 0.42rem 0;line-height:1.5;"><strong>Когда включать:</strong> {format_scientific_html(entry.when_to_refine)}</p>
+            <p style="margin:0;line-height:1.5;"><strong>Риски и корреляции:</strong> {format_scientific_html(entry.risks_and_correlations)}</p>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
 
 
 def render_param_help(glossary_key: str, label: str = "?") -> None:
@@ -357,10 +369,10 @@ def render_diagnostic_card(issue: DiagnosticIssue, theme: str = "dark") -> None:
         <div class="rp-diag-card">
             <div class="rp-diag-header">
                 {badge}
-                <span class="rp-diag-title-text">{html.escape(issue.title)}</span>
+                <span class="rp-diag-title-text">{format_scientific_html(issue.title)}</span>
             </div>
-            <div class="rp-diag-body">{html.escape(issue.explanation)}</div>
-            <div class="rp-diag-rec"><b>Рекомендация:</b> {html.escape(issue.recommendation)}</div>
+            <div class="rp-diag-body">{format_scientific_html(issue.explanation)}</div>
+            <div class="rp-diag-rec"><b>Рекомендация:</b> {format_scientific_html(issue.recommendation)}</div>
         </div>
         """,
         unsafe_allow_html=True,

@@ -178,6 +178,8 @@ def build_theme_css(theme: str = "dark") -> str:
     t_key = "light" if theme == "light" else "dark"
     t = THEME_TOKENS[t_key]
 
+    alert_code_bg = "rgba(15, 23, 42, 0.07)" if t_key == "light" else "rgba(255, 255, 255, 0.08)"
+
     data_editor_light_css = (
         """
 [data-testid="stDataEditor"] {
@@ -459,21 +461,47 @@ pre code {{
     font-size: 12.2px !important;
 }}
 
-/* Поля ввода, селекты и фокус-кольцо Diffracta */
+/* Поля ввода, селекты и фокус-кольцо Diffracta (Streamlit 1.68 / BaseWeb) */
+[data-testid="stTextInputRootElement"],
+[data-testid="stTextInputRootElement"] > div,
+[data-testid="stTextInputRootElement"] input,
+[data-testid="stNumberInputContainer"],
+[data-testid="stNumberInputContainer"] > div,
+[data-testid="stNumberInputContainer"] input,
 [data-baseweb="input"],
+[data-baseweb="input"] > div,
+[data-baseweb="input"] input,
 [data-baseweb="base-input"],
-[data-baseweb="select"] > div {{
+[data-baseweb="base-input"] input,
+[data-baseweb="select"] > div,
+[data-baseweb="select"] > div > div,
+[data-baseweb="select"] div[role="combobox"],
+[data-baseweb="select"] input,
+[data-baseweb="select"] [data-baseweb="base-input"] {{
     background-color: var(--rp-surface) !important;
     border-color: var(--rp-control-border) !important;
     color: var(--rp-text) !important;
+    -webkit-text-fill-color: var(--rp-text) !important;
+}}
+
+[data-testid="stTextInputRootElement"],
+[data-testid="stNumberInputContainer"],
+[data-baseweb="input"],
+[data-baseweb="base-input"],
+[data-baseweb="select"] > div {{
     border-radius: 8px !important;
 }}
 
-[data-baseweb="input"] input,
 [data-baseweb="select"] span,
-[data-baseweb="select"] div,
-[data-baseweb="select"] input {{
+[data-baseweb="select"] div {{
     color: var(--rp-text) !important;
+}}
+
+input::placeholder,
+textarea::placeholder {{
+    color: var(--rp-subtle) !important;
+    -webkit-text-fill-color: var(--rp-subtle) !important;
+    opacity: 1 !important;
 }}
 
 [data-baseweb="select"] svg {{
@@ -481,6 +509,8 @@ pre code {{
     color: var(--rp-muted) !important;
 }}
 
+[data-testid="stTextInputRootElement"]:focus-within,
+[data-testid="stNumberInputContainer"]:focus-within,
 [data-baseweb="input"]:focus-within,
 [data-baseweb="base-input"]:focus-within,
 [data-baseweb="select"] > div:focus-within,
@@ -508,14 +538,22 @@ input:focus {{
     color: var(--rp-tag-text) !important;
 }}
 
-/* Чекбоксы, радио и слайдеры */
+/* Чекбоксы, радио и слайдеры (невыбранные и активные состояния) */
 [data-baseweb="checkbox"],
 [data-baseweb="radio"],
 [data-testid="stSlider"] {{
     accent-color: var(--rp-accent) !important;
 }}
 
+[data-baseweb="checkbox"] [aria-checked="false"],
+[data-baseweb="checkbox"] > span:first-child,
+[data-baseweb="radio"] div[aria-checked="false"] {{
+    background-color: var(--rp-surface) !important;
+    border-color: var(--rp-control-border) !important;
+}}
+
 [data-baseweb="checkbox"] input:checked + div,
+[data-baseweb="checkbox"] input:checked + span,
 [data-baseweb="checkbox"] [aria-checked="true"] {{
     background-color: var(--rp-accent) !important;
     border-color: var(--rp-accent) !important;
@@ -527,6 +565,7 @@ input:focus {{
 }}
 
 [data-baseweb="radio"] div[aria-checked="true"] {{
+    background-color: var(--rp-surface) !important;
     border-color: var(--rp-accent) !important;
 }}
 
@@ -567,6 +606,8 @@ input:focus {{
 /* Popover, выпадающие списки и тултипы */
 [data-baseweb="popover"],
 [data-baseweb="popover"] > div,
+[data-baseweb="popover"] ul[role="listbox"],
+[data-baseweb="menu"],
 [data-testid="stPopoverBody"],
 [data-testid="stTooltipContent"],
 [data-baseweb="tooltip"] > div,
@@ -577,27 +618,47 @@ ul[role="listbox"] {{
     border-radius: 10px !important;
 }}
 
+[data-baseweb="menu"] li,
 li[role="option"] {{
     background-color: var(--rp-card-flat) !important;
     color: var(--rp-body-text) !important;
 }}
 
+[data-baseweb="menu"] li:hover,
 li[role="option"]:hover,
 li[role="option"][aria-selected="true"] {{
     background-color: var(--rp-surface-hover) !important;
     color: var(--rp-text) !important;
 }}
 
-/* Expander */
+/* Expander (Streamlit 1.68 details / summary / stExpanderDetails) */
 [data-testid="stExpander"] {{
     background-color: var(--rp-card-flat) !important;
     border: 1px solid var(--rp-border) !important;
     border-radius: 10px !important;
     box-shadow: var(--rp-card-shadow);
+    overflow: hidden;
+}}
+
+[data-testid="stExpander"] details,
+[data-testid="stExpander"] summary,
+[data-testid="stExpander"] details > summary {{
+    background-color: var(--rp-card-flat) !important;
+    color: var(--rp-text) !important;
+}}
+
+[data-testid="stExpander"] summary:hover,
+[data-testid="stExpander"] details > summary:hover {{
+    background-color: var(--rp-surface-hover) !important;
+}}
+
+[data-testid="stExpanderDetails"] {{
+    background-color: var(--rp-card-flat) !important;
 }}
 
 [data-testid="stExpander"] summary,
-[data-testid="stExpander"] summary p {{
+[data-testid="stExpander"] summary p,
+[data-testid="stExpander"] summary span {{
     color: var(--rp-text) !important;
     font-weight: 500;
 }}
@@ -659,6 +720,13 @@ li[role="option"][aria-selected="true"] {{
 [data-testid="stAlertContainer"] svg {{
     color: inherit !important;
     fill: currentColor !important;
+}}
+
+[data-testid="stAlert"] code,
+[data-testid="stAlertContainer"] code {{
+    background-color: {alert_code_bg} !important;
+    border: none !important;
+    color: inherit !important;
 }}
 
 /* File Uploader (dropzone, кнопка Browse files, список файлов) */
@@ -785,7 +853,13 @@ li[role="option"][aria-selected="true"] {{
 .rp-kpi-card sub,
 .rp-kpi-card sup,
 .rp-table sub,
-.rp-table sup {{
+.rp-table sup,
+.rp-diag-card sub,
+.rp-diag-card sup,
+.rp-glossary-card sub,
+.rp-glossary-card sup,
+[data-testid="stMarkdownContainer"] sub,
+[data-testid="stMarkdownContainer"] sup {{
     font-size: 0.72em;
     line-height: 0;
 }}
@@ -952,6 +1026,18 @@ li[role="option"][aria-selected="true"] {{
     grid-template-columns: repeat(4, minmax(0, 1fr));
     gap: 12px;
     margin-bottom: 1.25rem;
+}}
+
+@media (max-width: 1120px) {{
+    .rp-onboard-grid {{
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+    }}
+}}
+
+@media (max-width: 640px) {{
+    .rp-onboard-grid {{
+        grid-template-columns: 1fr;
+    }}
 }}
 
 .rp-onboard-step {{
@@ -1242,37 +1328,89 @@ div.stDownloadButton > button:not([kind="primary"]):not([data-testid="stBaseButt
     color: var(--rp-text) !important;
 }}
 
-/* Компактный переключатель темы в шапке и кнопки справки ? */
-.st-key-rp_theme_popover div[data-testid="stPopover"] > button {{
+div.stButton > button[kind="secondary"]:disabled,
+div.stButton > button[data-testid="stBaseButton-secondary"]:disabled,
+div.stDownloadButton > button:disabled {{
+    opacity: 0.48 !important;
+    cursor: not-allowed !important;
+    background-color: var(--rp-pill-bg) !important;
+    border-color: var(--rp-border) !important;
+    color: var(--rp-subtle) !important;
+}}
+
+div.stButton > button[kind="secondary"]:disabled p,
+div.stButton > button[kind="secondary"]:disabled span,
+div.stButton > button[data-testid="stBaseButton-secondary"]:disabled p,
+div.stButton > button[data-testid="stBaseButton-secondary"]:disabled span,
+div.stDownloadButton > button:disabled p,
+div.stDownloadButton > button:disabled span {{
+    color: var(--rp-subtle) !important;
+}}
+
+/* Компактный переключатель темы в шапке и кнопки справки ? (Streamlit 1.68) */
+[data-testid="stPopover"] button,
+button[data-testid="stPopoverButton"] {{
+    border-radius: 999px !important;
+    padding: 0.12rem 0.52rem !important;
+    min-height: 1.75rem !important;
+    font-size: 0.78rem !important;
+    font-weight: 600 !important;
+    border: 1px solid var(--rp-control-border) !important;
+    color: var(--rp-muted) !important;
+    background-color: var(--rp-surface) !important;
+}}
+
+[data-testid="stPopover"] button p,
+[data-testid="stPopover"] button span,
+button[data-testid="stPopoverButton"] p,
+button[data-testid="stPopoverButton"] span {{
+    color: var(--rp-muted) !important;
+}}
+
+[data-testid="stPopover"] button svg,
+button[data-testid="stPopoverButton"] svg {{
+    color: var(--rp-muted) !important;
+    fill: currentColor !important;
+}}
+
+[data-testid="stPopover"] button:hover,
+button[data-testid="stPopoverButton"]:hover {{
+    border-color: var(--rp-accent) !important;
+    color: var(--rp-text) !important;
+    background-color: var(--rp-surface-hover) !important;
+}}
+
+[data-testid="stPopover"] button:hover p,
+[data-testid="stPopover"] button:hover span,
+button[data-testid="stPopoverButton"]:hover p,
+button[data-testid="stPopoverButton"]:hover span,
+[data-testid="stPopover"] button:hover svg,
+button[data-testid="stPopoverButton"]:hover svg {{
+    color: var(--rp-text) !important;
+}}
+
+.st-key-rp_theme_popover [data-testid="stPopover"] button,
+.st-key-rp_theme_popover button[data-testid="stPopoverButton"] {{
     border-radius: 8px !important;
     padding: 0.28rem 0.7rem !important;
     min-height: 2.2rem !important;
     font-size: 0.95rem !important;
     border: 1px solid var(--rp-control-border) !important;
-    background: var(--rp-surface) !important;
+    background-color: var(--rp-surface) !important;
     color: var(--rp-text) !important;
 }}
 
-.st-key-rp_theme_popover div[data-testid="stPopover"] > button:hover {{
-    background: var(--rp-surface-hover) !important;
+.st-key-rp_theme_popover [data-testid="stPopover"] button p,
+.st-key-rp_theme_popover [data-testid="stPopover"] button span,
+.st-key-rp_theme_popover button[data-testid="stPopoverButton"] p,
+.st-key-rp_theme_popover button[data-testid="stPopoverButton"] span {{
+    color: var(--rp-text) !important;
+}}
+
+.st-key-rp_theme_popover [data-testid="stPopover"] button:hover,
+.st-key-rp_theme_popover button[data-testid="stPopoverButton"]:hover {{
+    background-color: var(--rp-surface-hover) !important;
     border-color: var(--rp-border-hover) !important;
-}}
-
-div[data-testid="stPopover"] > button {{
-    border-radius: 999px;
-    padding: 0.12rem 0.52rem;
-    min-height: 1.75rem;
-    font-size: 0.78rem;
-    font-weight: 600;
-    border: 1px solid var(--rp-control-border) !important;
-    color: var(--rp-muted) !important;
-    background: var(--rp-surface) !important;
-}}
-
-div[data-testid="stPopover"] > button:hover {{
-    border-color: var(--rp-accent) !important;
-    color: var(--rp-text) !important;
-    background: var(--rp-surface-hover) !important;
 }}
 
 /* Вкладки в стиле Pill Tabs */

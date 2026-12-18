@@ -39,9 +39,10 @@ if os.name == "nt":
 from streamlit.testing.v1 import AppTest
 
 from core.dron_parser import DEFAULT_INSTRUMENTS_DIR, DEFAULT_SAMPLES_DIR, DEFAULT_WORKSPACE_DIR
+from core.exporter import format_scientific_html as exporter_format_scientific_html
 from core.gsas_engine import RietveldSession
 from core.version import APP_NAME, APP_VERSION
-from ui.components import build_styled_table_html, render_styled_table
+from ui.components import build_styled_table_html, format_scientific_html, render_styled_table
 from ui.plots import PLOT_PALETTES
 from ui.styles import THEME_LABELS, THEME_TOKENS, brand_logo_svg, build_theme_css
 
@@ -93,6 +94,7 @@ def _check_themes_and_css_coverage() -> None:
         assert f"color-scheme: {name};" in css, f"Отсутствует color-scheme: {name}!"
         for selector in (
             '[data-testid="stAlert"]',
+            '[data-testid="stAlert"] code',
             '[data-testid="stFileUploaderDropzone"]',
             '[data-testid="stFileUploaderFile"]',
             '[data-testid="stCodeBlock"]',
@@ -100,6 +102,18 @@ def _check_themes_and_css_coverage() -> None:
             '[data-testid="stDataEditor"]',
             '[data-baseweb="tag"]',
             '[data-testid="stExpander"]',
+            '[data-testid="stExpander"] summary',
+            '[data-testid="stExpanderDetails"]',
+            '[data-testid="stTextInputRootElement"]',
+            '[data-testid="stNumberInputContainer"]',
+            '[data-baseweb="input"] input',
+            '[data-testid="stPopover"] button',
+            'button[data-testid="stPopoverButton"]',
+            '[aria-checked="false"]',
+            'div.stButton > button[kind="secondary"]:disabled',
+            'div.stDownloadButton > button:disabled',
+            "@media (max-width: 1120px)",
+            "@media (max-width: 640px)",
             '[data-testid="stSidebarCollapseButton"]',
             '[data-testid="collapsedControl"]',
             ".rp-table",
@@ -107,6 +121,9 @@ def _check_themes_and_css_coverage() -> None:
             ".rp-onboard",
         ):
             assert selector in css, f"Отсутствует CSS-правило {selector!r} в теме {name}!"
+
+    assert "rgba(15, 23, 42, 0.07)" in css_light
+    assert "rgba(255, 255, 255, 0.08)" in css_dark
 
     # Инверсия canvas для stDataEditor должна применяться только в светлой теме
     assert "filter: invert(" in css_light
@@ -160,7 +177,31 @@ def _check_styled_table_component() -> None:
     assert "&lt;script&gt;alert(&quot;xss&quot;)&lt;/script&gt;" in html_out
     assert "Phase A &amp; B &lt;1&gt;" in html_out
     assert 'class="rp-num"' in html_out
-    print("  OK | HTML-экранирование ячеек, научные индексы в заголовках и прокрутка таблиц работают корректно.")
+
+    # Проверка format_scientific_html() (единая реализация для UI и HTML-отчёта)
+    assert format_scientific_html is exporter_format_scientific_html
+    assert format_scientific_html("|F_calc(hkl)|²") == "|F<sub>calc</sub>(hkl)|²"
+    assert format_scientific_html("R_wp = 5.4%, U_iso = 0.02 Å², 1/μ_eff") == (
+        "R<sub>wp</sub> = 5.4%, U<sub>iso</sub> = 0.02 Å², 1/μ<sub>eff</sub>"
+    )
+    assert format_scientific_html("Σ w_i (Y_obs,i − Y_calc,i)²") == (
+        "Σ w<sub>i</sub> (Y<sub>obs,i</sub> − Y<sub>calc,i</sub>)²"
+    )
+    assert format_scientific_html("Δ2θ_zero и 2θ_min..2θ_max") == (
+        "Δ2θ<sub>zero</sub> и 2θ<sub>min</sub>..2θ<sub>max</sub>"
+    )
+    # Защита от XSS и сохранность имён файлов / кодов диагностики
+    safe_out = format_scientific_html(
+        '<script>alert(1)</script> history_meta.json step_id RWP_DEGRADED fit_curves.csv'
+    )
+    assert "<script>" not in safe_out and "&lt;script&gt;" in safe_out
+    assert "history_meta.json" in safe_out
+    assert "step_id" in safe_out
+    assert "RWP_DEGRADED" in safe_out
+    assert "fit_curves.csv" in safe_out
+    assert "<sub>" not in safe_out
+
+    print("  OK | HTML-экранирование, format_scientific_html() и нативные таблицы работают корректно.")
 
 
 def _check_apptest_dark_and_light_full_flow() -> None:
@@ -227,6 +268,7 @@ def _check_apptest_dark_and_light_full_flow() -> None:
     assert "R<sub>F</sub> (%)" in md_light
     assert "U<sub>iso</sub>/U<sub>eq</sub> (Å²)" in md_light
     assert "F<sub>o</sub>²/F<sub>c</sub>²" in md_light
+    assert "F<sub>calc</sub>" in md_light, "В справочнике должны отображаться форматированные индексы F<sub>calc</sub>!"
     assert 'class="rp-table"' in md_light
     # В UI остаётся только 1 интерактивный st.data_editor (редактор атомов); read-only st.dataframe удалены
     assert len(at.dataframe) == 1, f"Ожидался ровно 1 интерактивный data_editor, найдено {len(at.dataframe)}"

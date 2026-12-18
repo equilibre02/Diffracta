@@ -43,6 +43,78 @@ from core.dron_parser import RadiationMetadata
 from core.gsas_engine import EIGHT_PI_SQ, ParamValue, RefinementResult, RietveldSession
 from core.version import APP_NAME, APP_VERSION
 
+# Кристаллографические обозначения для безопасного преобразования в HTML-индексы <sub>
+_SCIENTIFIC_SUBSCRIPT_MAP: dict[str, str] = {
+    "F_calc": "F<sub>calc</sub>",
+    "F_obs": "F<sub>obs</sub>",
+    "F_hkl": "F<sub>hkl</sub>",
+    "d_hkl": "d<sub>hkl</sub>",
+    "d_min": "d<sub>min</sub>",
+    "Q_max": "Q<sub>max</sub>",
+    "R_wp": "R<sub>wp</sub>",
+    "R_p": "R<sub>p</sub>",
+    "R_exp": "R<sub>exp</sub>",
+    "R_F": "R<sub>F</sub>",
+    "Y_obs,i": "Y<sub>obs,i</sub>",
+    "Y_calc,i": "Y<sub>calc,i</sub>",
+    "Y_obs": "Y<sub>obs</sub>",
+    "Y_calc": "Y<sub>calc</sub>",
+    "Y_bkg": "Y<sub>bkg</sub>",
+    "U_iso": "U<sub>iso</sub>",
+    "U_eq": "U<sub>eq</sub>",
+    "B_iso": "B<sub>iso</sub>",
+    "B_overall": "B<sub>overall</sub>",
+    "N_obs": "N<sub>obs</sub>",
+    "N_vars": "N<sub>vars</sub>",
+    "S_hist": "S<sub>hist</sub>",
+    "S_p": "S<sub>p</sub>",
+    "S_j": "S<sub>j</sub>",
+    "W_p": "W<sub>p</sub>",
+    "Z_p": "Z<sub>p</sub>",
+    "M_p": "M<sub>p</sub>",
+    "V_p": "V<sub>p</sub>",
+    "Z_j": "Z<sub>j</sub>",
+    "M_j": "M<sub>j</sub>",
+    "V_j": "V<sub>j</sub>",
+    "r_MD": "r<sub>MD</sub>",
+    "μ_eff": "μ<sub>eff</sub>",
+    "θ_max": "θ<sub>max</sub>",
+    "2θ_min": "2θ<sub>min</sub>",
+    "2θ_max": "2θ<sub>max</sub>",
+    "2θ_start": "2θ<sub>start</sub>",
+    "2θ_end": "2θ<sub>end</sub>",
+    "Δ2θ_zero": "Δ2θ<sub>zero</sub>",
+    "β_size": "β<sub>size</sub>",
+    "β_strain": "β<sub>strain</sub>",
+    "σ_i": "σ<sub>i</sub>",
+    "σ_p": "σ<sub>p</sub>",
+    "w_i": "w<sub>i</sub>",
+    "T_k": "T<sub>k</sub>",
+    "A_ij": "A<sub>ij</sub>",
+    "B_0": "B<sub>0</sub>",
+    "B_n": "B<sub>n</sub>",
+}
+
+_SCIENTIFIC_SUBSCRIPT_RE: re.Pattern[str] = re.compile(
+    r"(?<![A-Za-zА-Яа-яЁё0-9_])("
+    + "|".join(re.escape(k) for k in sorted(_SCIENTIFIC_SUBSCRIPT_MAP, key=len, reverse=True))
+    + r")(?![A-Za-zА-Яа-яЁё0-9_])"
+)
+
+
+def format_scientific_html(text: str) -> str:
+    """Экранирует HTML и преобразует кристаллографические обозначения в нижние индексы <sub>.
+
+    Безопасна к XSS и не искажает имена файлов (например, `history_meta.json`),
+    идентификаторы (`step_id`) и коды диагностики (`RWP_DEGRADED`).
+    """
+    escaped = html.escape(str(text))
+    return _SCIENTIFIC_SUBSCRIPT_RE.sub(
+        lambda match: _SCIENTIFIC_SUBSCRIPT_MAP[match.group(1)],
+        escaped,
+    )
+
+
 # Палитра для штрихов Брэгга отдельных фаз (контрастная и дружелюбная к печати)
 BRAGG_PHASE_COLORS: tuple[str, ...] = (
     "#1B7837",
@@ -1170,9 +1242,9 @@ def export_analysis_report_html(
         issues_cards.append(
             f'<div class="issue-card {scls}">'
             f'<div class="issue-head"><span class="badge">{html.escape(iss.severity.value)}</span> '
-            f'<span class="mono">{html.escape(iss.code)}</span> — <strong>{html.escape(iss.title)}</strong></div>'
-            f'<div class="issue-body">{html.escape(iss.explanation)}</div>'
-            f'<div class="issue-rec"><b>Рекомендация:</b> {html.escape(iss.recommendation)}</div>'
+            f'<span class="mono">{html.escape(iss.code)}</span> — <strong>{format_scientific_html(iss.title)}</strong></div>'
+            f'<div class="issue-body">{format_scientific_html(iss.explanation)}</div>'
+            f'<div class="issue-rec"><b>Рекомендация:</b> {format_scientific_html(iss.recommendation)}</div>'
             "</div>"
         )
     issues_html = "\n".join(issues_cards) if issues_cards else '<p class="muted">Замечаний нет.</p>'
@@ -1278,6 +1350,7 @@ def export_analysis_report_html(
   .badge {{ font-weight: 700; font-size: 11px; }}
   .issue-body {{ margin-top: 4px; }}
   .issue-rec {{ margin-top: 3px; color: #3f3f46; font-size: 12px; }}
+  sub, sup {{ font-size: 0.72em; line-height: 0; }}
   @media print {{
     body {{ padding: 0; }}
     h2 {{ page-break-after: avoid; }}
