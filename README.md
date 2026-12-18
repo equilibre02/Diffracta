@@ -34,7 +34,7 @@
 
 ### Способ 2. Из исходников (GitHub)
 ```powershell
-git clone <URL_репозитория_Diffracta>
+git clone https://github.com/equilibre02/Diffracta.git
 cd Diffracta
 ```
 1. Запустите **`install.bat`** (скрипт найдёт `mamba`/`conda` и создаст среду `rietveld_app` из [`environment.yml`](environment.yml)), либо выполните вручную в Miniforge / Conda Prompt:
