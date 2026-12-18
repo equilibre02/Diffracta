@@ -1,4 +1,4 @@
-"""Инструменты фазового скрининга, поиска пиков и диагностики текстуры для RietveldPilot.
+"""Инструменты фазового скрининга, поиска пиков и диагностики текстуры для Diffracta.
 
 Функционал:
 - Поиск значимых пиков на экспериментальной порошковой дифрактограмме с устойчивой
@@ -141,8 +141,8 @@ def detect_experimental_peaks(
     if max_net <= 0.0 or not math.isfinite(max_net):
         return []
 
-    min_prom = max(float(prominence_sigma) * sigma_noise, 0.008 * max_net)
-    min_height = max(3.0 * sigma_noise, 0.005 * max_net)
+    min_prom = max(float(prominence_sigma) * sigma_noise, 0.002 * max_net)
+    min_height = max(3.0 * sigma_noise, 0.0015 * max_net)
     distance_pts = max(1, int(round(float(min_distance_deg) / step)))
 
     peak_indices, props = signal.find_peaks(

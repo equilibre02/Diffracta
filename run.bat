@@ -50,7 +50,7 @@ if /I "%CONDA_DEFAULT_ENV%"=="rietveld_app" (
 
 echo.
 echo ============================================================================
-echo [ОШИБКА] Не найдена рабочая среда Python для запуска RietveldPilot!
+echo [ОШИБКА] Не найдена рабочая среда Python для запуска Diffracta!
 echo ============================================================================
 echo.
 echo Проверены варианты:
@@ -82,7 +82,7 @@ if "%IS_PORTABLE%"=="1" (
     if not exist "%ENV_DIR%\.unpacked" (
         if exist "%ENV_DIR%\Scripts\conda-unpack.exe" (
             echo.
-            echo [RietveldPilot] Первичная настройка портативной среды ^(15-30 сек^)...
+            echo [Diffracta] Первичная настройка портативной среды ^(15-30 сек^)...
             "%ENV_DIR%\Scripts\conda-unpack.exe"
             if errorlevel 1 (
                 echo.
@@ -94,7 +94,7 @@ if "%IS_PORTABLE%"=="1" (
             >"%ENV_DIR%\.unpacked" echo unpacked
         ) else if exist "%ENV_DIR%\_conda-unpack.exe" (
             echo.
-            echo [RietveldPilot] Первичная настройка портативной среды ^(15-30 сек^)...
+            echo [Diffracta] Первичная настройка портативной среды ^(15-30 сек^)...
             "%ENV_DIR%\_conda-unpack.exe"
             if errorlevel 1 (
                 echo.
@@ -110,7 +110,7 @@ if "%IS_PORTABLE%"=="1" (
 
 echo.
 echo ============================================================================
-echo   RietveldPilot — Запуск веб-интерфейса (GSAS-II + Streamlit)
+echo   Diffracta — Запуск веб-интерфейса (GSAS-II + Streamlit)
 echo   Среда: %ENV_MODE%
 echo   Путь:  %ENV_DIR%
 echo   Откройте в браузере: http://localhost:8501

@@ -230,16 +230,43 @@ def _check_streamlit_apptest_flow() -> None:
     assert not at.exception and at.session_state["rp_theme"] == "dark"
     print("  OK | Тема Neutral Dark/Light переключается через компактный popover в шапке; сайдбар чист от selectbox.")
 
-    # Нажимаем кнопку загрузки демо-образца ZIF-8 3.1
-    btn_demo = next(b for b in at.sidebar.button if b.key == "btn_load_demo")
-    btn_demo.click().run()
-    assert not at.exception, f"Исключение после загрузки демо: {at.exception}"
+    # Проверяем отсутствие демо-кнопки и упоминаний ZIF-8 на стартовом экране
+    assert not any(b.key == "btn_load_demo" for b in at.sidebar.button), (
+        "Кнопка btn_load_demo должна быть удалена из prod UI!"
+    )
+    initial_md = "\n".join(m.value for m in list(at.markdown) + list(at.sidebar.markdown))
+    assert "ZIF-8" not in initial_md, "Стартовый экран не должен содержать упоминаний ZIF-8!"
+
+    # Программно загружаем тестовую фикстуру ZIF-8 3.1 в сессию AppTest
+    demo_sess = RietveldSession(
+        session_name=at.session_state["rp_session_name"],
+        workspace_root=DEFAULT_WORKSPACE_DIR,
+    )
+    demo_sess.load_data(
+        data_path=DEFAULT_SAMPLES_DIR / "ZIF-8 3.1.txt",
+        irf_path=DEFAULT_INSTRUMENTS_DIR / "Al2O3_250mkm.irf",
+        max_cycles=5,
+    )
+    demo_sess.add_phase(DEFAULT_SAMPLES_DIR / "zif-8.cif", name="ZIF-8")
+    demo_sess.set_background(n_coeffs=8, refine=True)
+    demo_sess.save_state()
+    at.session_state["rp_session"] = demo_sess
+    at.session_state["rp_result"] = None
+    at.session_state["rp_prev_result"] = None
+    at.session_state["rp_issues"] = []
+    at.session_state["rp_last_error"] = None
+    at.session_state["rp_export_cache"] = None
+    at.session_state["rp_quick_report_cache"] = None
+    at.session_state["rp_peaks_cache"] = None
+    at.session_state["rp_state_version"] = int(at.session_state["rp_state_version"]) + 1
+    at.run()
+    assert not at.exception, f"Исключение после загрузки фикстуры: {at.exception}"
 
     sess: RietveldSession = at.session_state["rp_session"]
     assert sess.gpx is not None
     assert sess.diffraction_data is not None and sess.diffraction_data.num_points == 5195
     assert sess.get_phase_names() == ["ZIF-8"]
-    print(f"  OK | Демо загружено в UI: {sess.diffraction_data.sample_name} ({sess.diffraction_data.num_points} точек).")
+    print(f"  OK | Фикстура загружена в UI: {sess.diffraction_data.sample_name} ({sess.diffraction_data.num_points} точек).")
 
     # Проверяем сегментный переключатель шкалы интенсивности (Линейная | √I | Log) в карточке графика
     seg = at.segmented_control(key="plot_intensity_scale")

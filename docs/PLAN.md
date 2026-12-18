@@ -1,4 +1,4 @@
-# План разработки RietveldPilot
+# План разработки Diffracta
 
 Живой план поэтапного создания локального приложения для полнопрофильного уточнения PXRD на базе `GSASIIscriptable`.
 
@@ -55,3 +55,9 @@
 - [x] Расширить `core/gsas_engine.py`: добавить `f_obs_sq`/`f_calc_sq` в `BraggReflection` (извлечение реальных столбцов `RefList` GSAS-II) и метод `preview_phase_reflections()` на базе `GSASIIlattice`/`GSASIIspc` без мутации модели и истории Undo.
 - [x] Интегрировать в `core/diagnostics.py`, `ui/plots.py`, `ui/components.py` и `app.py`: подсказка `TEXTURE_DETECTED_HINT`, штрихи Брэгга на графике до запуска уточнения, подсветка «Непокрытые пики» и новая вкладка «Фазовый скрининг и текстура» с быстрым выбором оси `[h k l]` для `March–Dollase`.
 - [x] Создать и пройти приёмочный тест `tests/test_stage9_phase_and_texture.py`, обновить документацию и подтвердить прохождение всего набора `pytest tests/`.
+
+## Этап 10. Ребрендинг Diffracta v1.0.0, очистка prod UI, фикстуры, аудит-багфиксы и геометрия съёмки
+- [x] Создать `core/version.py` (`APP_NAME = "Diffracta"`, `APP_VERSION = "1.0.0"`, `ENV_SCHEMA_VERSION = 1`, `GITHUB_REPO`) и провести полный ребрендинг (`RietveldPilot` → `Diffracta`) в `app.py`, `ui/`, `core/`, `run.bat`, `README.md`, `docs/PLAN.md`.
+- [x] Перенести тестовые образцы из `data/samples/` в `tests/fixtures/samples/` (удалив `data/samples/`), полностью убрать демо-кнопку, выбор `.cif` из `data/samples/` и упоминания ZIF-8 из prod UI; адаптировать UI-тесты к программной загрузке фикстур.
+- [x] Исправить 5 найденных на аудите багов: `math.arcsin` → `math.asin` в `preview_phase_reflections()`; честный режим «Без файла `.irf` (базовый профиль)» (`use_default_irf=False`, `use_instruments_dir=False`); однопроходный экспорт `build_export_bundle_artifacts()`; авторазворот убывающих $2\theta$ в `parse_dron_txt()`, пониженный порог слабых примесных пиков в `detect_experimental_peaks()`, единицы `Transparency` (`см`, $1/\mu_{\text{eff}}$) и `abs(max_shift_esd)` в `core/exporter.py`; устранение предупреждений `pk_prom_sigma`/`pk_match_tol`, уведомление при разрыве `Equiv`, отображение объёма $V$ для некубических фаз в KPI-карточке и `save_state()` при изменении параметров в сайдбаре.
+- [x] Исправить терминологию в `core/glossary.py` (поправка Берара–Лелана, Bérar & Lelann, 1991; унификация `ё`), добавить переключение 3 геометрий дифрактометра (`get_sample_geometry` / `set_sample_geometry` и селектор на Шаге 2) и подтвердить всё автотестом `tests/test_stage10_audit_and_rebrand.py` + полным прогоном `pytest tests/`.

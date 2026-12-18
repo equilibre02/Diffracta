@@ -1,4 +1,4 @@
-"""Расчетный движок RietveldPilot поверх официального API GSAS-II (GSASIIscriptable).
+"""Расчетный движок Diffracta поверх официального API GSAS-II (GSASIIscriptable).
 
 Принципы:
 - Никакой самописной математики Ритвельда и никаких заглушек.
@@ -37,6 +37,14 @@ from core.dron_parser import (
     load_and_convert_diffraction_data,
     read_text_auto_encoding,
 )
+from core.version import APP_NAME
+
+# Поддерживаемые геометрии дифрактометра для UI и движка
+GEOMETRY_OPTIONS: dict[str, str] = {
+    "parallel_beam": "Параллельный пучок (зеркало Гёбеля)",
+    "bragg_brentano": "Брэгг–Брентано (фокусирующий)",
+    "debye_scherrer": "Дебай–Шеррер (капилляр)",
+}
 
 # Константа перевода U_iso -> B_iso (B_iso = 8 * pi^2 * U_iso)
 EIGHT_PI_SQ: float = 8.0 * math.pi * math.pi
@@ -385,7 +393,7 @@ class RietveldSession:
             "shift factor": 1.0,
             "Marquardt": -3.0,
             "ShowCell": False,
-            "Author": "RietveldPilot",
+            "Author": APP_NAME,
             "Seq Data": [],
             "Copy2Next": False,
             "Reverse Seq": False,
@@ -489,6 +497,11 @@ class RietveldSession:
         else:
             self.gpx.save()
 
+    def save_state(self) -> None:
+        """Публичный метод атомарного сохранения текущего состояния проекта .gpx на диск."""
+        if self.gpx is not None:
+            self._safe_save_gpx()
+
     def _require_project(self) -> None:
         self._ensure_project_healthy()
         if self.gpx is None or self.hist is None:
@@ -547,6 +560,7 @@ class RietveldSession:
         instprm_path: Optional[Path] = None,
         max_cycles: int = 10,
         radiation_override: Optional[RadiationMetadata] = None,
+        use_default_irf: bool = True,
     ) -> DiffractionData:
         """Загружает экспериментальную дифрактограмму и приборный профиль в новый проект .gpx."""
         data_file = Path(data_path)
@@ -597,6 +611,7 @@ class RietveldSession:
                 workspace_dir=self.session_dir,
                 instruments_dir=DEFAULT_INSTRUMENTS_DIR,
                 radiation_override=effective_rad,
+                use_instruments_dir=use_default_irf,
             )
             self.instprm_path = default_prm.output_path
             self.inst_conversion = None
@@ -623,6 +638,7 @@ class RietveldSession:
                     ratio=rad_info.get("ratio"),
                 )
         self.set_max_cycles(int(max_cycles))
+        self._get_controls_data()["DiffractaGeometry"] = "parallel_beam"
         self.set_damping(0.0)
 
         # По умолчанию для ДРОН-8Т (зеркало Гёбеля): Sample displacement и Transparency выключены
@@ -1239,6 +1255,83 @@ class RietveldSession:
         self._require_project()
         geom_type = str(self.hist.SampleParameters.get("Type", "Bragg-Brentano"))
         return "Shift" if "Bragg" in geom_type else "DisplaceX"
+
+    def get_sample_geometry(self) -> str:
+        """Возвращает текущую геометрию дифрактометра: 'parallel_beam', 'bragg_brentano' или 'debye_scherrer'."""
+        self._require_project()
+        ctrl = self._get_controls_data()
+        stored = ctrl.get("DiffractaGeometry")
+        if isinstance(stored, str) and stored in GEOMETRY_OPTIONS:
+            return stored
+        sp = self.hist.SampleParameters
+        geom_type = str(sp.get("Type", "Bragg-Brentano"))
+        if "Debye" in geom_type:
+            return "debye_scherrer"
+        shift_entry = sp.get("Shift", [0.0, False])
+        transp_entry = sp.get("Transparency", [0.0, False])
+        if (
+            bool(shift_entry[1])
+            or abs(float(shift_entry[0])) > 1e-6
+            or bool(transp_entry[1])
+            or abs(float(transp_entry[0])) > 1e-6
+        ):
+            return "bragg_brentano"
+        return "parallel_beam"
+
+    def set_sample_geometry(self, geometry: str) -> None:
+        """Задает геометрию дифрактометра и синхронизирует SampleParameters['Type'] в GSAS-II.
+
+        Принимает ключи ('parallel_beam', 'bragg_brentano', 'debye_scherrer'),
+        русские подписи из GEOMETRY_OPTIONS или строки GSAS-II ('Bragg-Brentano', 'Debye-Scherrer').
+        """
+        self._require_project()
+        raw = str(geometry).strip()
+        label_to_key = {v.lower(): k for k, v in GEOMETRY_OPTIONS.items()}
+        alias_map = {
+            "parallel_beam": "parallel_beam",
+            "bragg_brentano": "bragg_brentano",
+            "bragg-brentano": "bragg_brentano",
+            "debye_scherrer": "debye_scherrer",
+            "debye-scherrer": "debye_scherrer",
+        }
+        target = alias_map.get(raw.lower()) or label_to_key.get(raw.lower())
+        if target is None:
+            raise ValueError(
+                f"Неизвестная геометрия дифрактометра: {geometry!r}. "
+                f"Допустимы: {', '.join(GEOMETRY_OPTIONS.keys())}"
+            )
+
+        sp = self.hist.SampleParameters
+        ctrl = self._get_controls_data()
+        expected_gsas_type = "Debye-Scherrer" if target == "debye_scherrer" else "Bragg-Brentano"
+        if ctrl.get("DiffractaGeometry") == target and str(sp.get("Type", "")) == expected_gsas_type:
+            return
+
+        sp["Type"] = expected_gsas_type
+        if target == "parallel_beam":
+            if "Shift" in sp:
+                sp["Shift"][1] = False
+            if "DisplaceX" in sp:
+                sp["DisplaceX"][1] = False
+            if "Transparency" in sp:
+                sp["Transparency"][1] = False
+        elif target == "bragg_brentano":
+            if "DisplaceX" in sp:
+                sp["DisplaceX"][1] = False
+            if "Shift" not in sp:
+                sp["Shift"] = [0.0, False]
+            if "Transparency" not in sp:
+                sp["Transparency"] = [0.0, False]
+        elif target == "debye_scherrer":
+            if "Shift" in sp:
+                sp["Shift"][1] = False
+            if "Transparency" in sp:
+                sp["Transparency"][1] = False
+            if "DisplaceX" not in sp:
+                sp["DisplaceX"] = [0.0, False]
+
+        ctrl["DiffractaGeometry"] = target
+        self._safe_save_gpx()
 
     def set_sample_displacement(
         self,
@@ -2033,7 +2126,7 @@ class RietveldSession:
                 if not math.isfinite(pos):
                     s = float(lam1) / (2.0 * d_val)
                     if 0.0 < s < 1.0:
-                        pos = float(2.0 * math.degrees(math.arcsin(s)) + zero_val)
+                        pos = float(2.0 * math.degrees(math.asin(s)) + zero_val)
 
                 if math.isfinite(pos) and lo <= pos <= hi:
                     reflections.append(

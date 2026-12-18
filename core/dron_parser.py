@@ -16,10 +16,13 @@ from typing import Optional
 
 import numpy as np
 
+from core.version import APP_NAME
+
 # Базовые относительные пути проекта (никаких захардкоженных абсолютных путей)
 PROJECT_ROOT: Path = Path(__file__).resolve().parent.parent
 DEFAULT_DATA_DIR: Path = PROJECT_ROOT / "data"
-DEFAULT_SAMPLES_DIR: Path = DEFAULT_DATA_DIR / "samples"
+TEST_FIXTURES_SAMPLES_DIR: Path = PROJECT_ROOT / "tests" / "fixtures" / "samples"
+DEFAULT_SAMPLES_DIR: Path = TEST_FIXTURES_SAMPLES_DIR
 DEFAULT_INSTRUMENTS_DIR: Path = DEFAULT_DATA_DIR / "instruments"
 DEFAULT_WORKSPACE_DIR: Path = PROJECT_ROOT / "workspace"
 
@@ -511,10 +514,7 @@ def parse_dron_txt(file_path: Path) -> DiffractionData:
     intensity = np.asarray(intensity_list, dtype=np.float64)
     esd = np.asarray(esd_list, dtype=np.float64) if len(esd_list) == len(two_theta_list) else None
 
-    if not np.all(np.isfinite(two_theta)) or not np.all(np.isfinite(intensity)):
-        raise ValueError(f"Обнаружены нечисловые значения (NaN/Inf) в файле: {path}")
-    if np.any(np.diff(two_theta) <= 0):
-        raise ValueError(f"Значения 2Theta не строго возрастают в файле: {path}")
+    two_theta, intensity, esd = _finalize_diffraction_arrays(two_theta, intensity, esd, path)
 
     return DiffractionData(
         source_path=path,
@@ -905,7 +905,7 @@ def save_as_xye(
         output_path = workspace / out_name
 
     header_lines = [
-        "# Converted by RietveldPilot for GSAS-II",
+        f"# Converted by {APP_NAME} for GSAS-II",
         f"# SourceFormat: {data.source_format}",
         f"# Points: {data.num_points} | Range: {data.two_theta_min:.4f} - {data.two_theta_max:.4f} deg",
     ]
@@ -1068,7 +1068,7 @@ def parse_fullprof_irf(irf_path: Path) -> FullProfIRF:
         raise ValueError(
             f"Времяпролетные (TOF) / импульсно-нейтронные профили не поддерживаются "
             f"(IRESO={ireso}, NPROF={nprof}, маркеры={tof_keywords_found}) в {path.name}. "
-            "RietveldPilot работает только с монохроматическим CW рентгеновским излучением "
+            f"{APP_NAME} работает только с монохроматическим CW рентгеновским излучением "
             "(IRESO=1, NPROF=7 или NPROF=5)."
         )
     if ireso != 1:
@@ -1311,7 +1311,7 @@ def convert_irf_to_instprm(
         else "S_L + D_L"
     )
     lam_note = (
-        "приоритет из экспериментального .txt"
+        "приоритет из эксперимента / настроек излучения"
         if wavelength_source == "experiment"
         else "из .irf"
     )
@@ -1409,10 +1409,11 @@ def create_default_instprm(
     instruments_dir: Path = DEFAULT_INSTRUMENTS_DIR,
     radiation_override: Optional[RadiationMetadata] = None,
     output_name: str = "default_instrument.instprm",
+    use_instruments_dir: bool = True,
 ) -> GSASInstPrm:
-    """Создает пресет .instprm по умолчанию из .irf в data/instruments/ или базовый Cu K-alpha."""
+    """Создает пресет .instprm по умолчанию из .irf в data/instruments/ или базовый профиль."""
     inst_dir = Path(instruments_dir)
-    if inst_dir.exists():
+    if use_instruments_dir and inst_dir.exists():
         irf_files = sorted(inst_dir.glob("*.irf"))
         if irf_files:
             result = convert_irf_to_instprm(

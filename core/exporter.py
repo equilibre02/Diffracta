@@ -41,6 +41,7 @@ from core.diagnostics import (
 )
 from core.dron_parser import RadiationMetadata
 from core.gsas_engine import EIGHT_PI_SQ, ParamValue, RefinementResult, RietveldSession
+from core.version import APP_NAME, APP_VERSION
 
 # Палитра для штрихов Брэгга отдельных фаз (контрастная и дружелюбная к печати)
 BRAGG_PHASE_COLORS: tuple[str, ...] = (
@@ -503,8 +504,8 @@ def build_summary_rows(
     if m.chi2 is not None:
         rows.append(SummaryRow("Метрики качества", "chi^2", f"{m.chi2:.3f}", ""))
     if m.max_shift_esd is not None:
-        rows.append(SummaryRow("Метрики качества", "Max shift/ESD", f"{m.max_shift_esd:.3f}", ""))
-        conv_lbl = "Да" if (m.converged and m.max_shift_esd <= 0.1) else "Требуются циклы"
+        rows.append(SummaryRow("Метрики качества", "Max shift/ESD", f"{abs(m.max_shift_esd):.3f}", ""))
+        conv_lbl = "Да" if (m.converged and abs(m.max_shift_esd) <= 0.1) else "Требуются циклы"
         rows.append(SummaryRow("Метрики качества", "Сходимость МНК", conv_lbl, ""))
 
     rows.append(SummaryRow("Глобальные параметры", "Zero-shift", _format_param_value(result.zero, 4), "°"))
@@ -515,6 +516,15 @@ def build_summary_rows(
                 f"Sample displacement ({result.sample_displacement_key})",
                 _format_param_value(result.sample_displacement, 2),
                 "мкм",
+            )
+        )
+    if result.transparency.refined or abs(result.transparency.value) > 1e-6:
+        rows.append(
+            SummaryRow(
+                "Глобальные параметры",
+                "Прозрачность (Transparency)",
+                _format_param_value(result.transparency, 4),
+                "см (1/μ_eff; μ_eff в см⁻¹)",
             )
         )
     rows.append(SummaryRow("Глобальные параметры", "Асимметрия (SH/L)", _format_param_value(result.sh_l, 4), ""))
@@ -947,7 +957,7 @@ def export_analysis_report_markdown(
     lines: list[str] = [
         f"# Отчёт по полнопрофильному рентгеноструктурному анализу — {ctx['sample_name']}",
         "",
-        f"*Сформировано в RietveldPilot: {ctx['generated_at']}*",
+        f"*Сформировано в {APP_NAME} v{APP_VERSION}: {ctx['generated_at']}*",
         "",
         "## 1. Метаданные эксперимента и глобальные параметры",
         "",
@@ -963,7 +973,7 @@ def export_analysis_report_markdown(
         f"| Исключённые области 2θ | {excl_text} |",
         f"| Zero-shift (°) | `{_format_param_value(result.zero, 4)}` |",
         f"| Sample displacement ({result.sample_displacement_key}, мкм) | `{_format_param_value(result.sample_displacement, 2)}` |",
-        f"| Transparency | `{_format_param_value(result.transparency, 4)}` |",
+        f"| Transparency (см, 1/μ_eff; μ_eff в см⁻¹) | `{_format_param_value(result.transparency, 4)}` |",
         f"| Асимметрия SH/L | `{_format_param_value(result.sh_l, 4)}` |",
         f"| Демпфирование (Damping) | `{result.damping:.2f}` |",
         "",
@@ -976,8 +986,8 @@ def export_analysis_report_markdown(
         f"| R_exp | {f'{m.rexp:.2f}' if m.rexp is not None else '—'} | % |",
         f"| GOF | {f'{m.gof:.3f}' if m.gof is not None else '—'} | — |",
         f"| χ² | {f'{m.chi2:.3f}' if m.chi2 is not None else '—'} | — |",
-        f"| Max shift/ESD (Δ/σ) | {f'{m.max_shift_esd:.3f}' if m.max_shift_esd is not None else '—'} | — |",
-        f"| Сходимость МНК | {'Да' if (m.converged and (m.max_shift_esd is None or m.max_shift_esd <= 0.1)) else 'Требуются циклы'} | — |",
+        f"| Max shift/ESD (Δ/σ) | {f'{abs(m.max_shift_esd):.3f}' if m.max_shift_esd is not None else '—'} | — |",
+        f"| Сходимость МНК | {'Да' if (m.converged and (m.max_shift_esd is None or abs(m.max_shift_esd) <= 0.1)) else 'Требуются циклы'} | — |",
         f"| Число точек (N_obs) / параметров (N_vars) | {m.n_obs} / {m.n_vars} | — |",
         "",
         "## 3. Сводная таблица активных фаз (формат IUCr `val(esd)`)",
@@ -1103,7 +1113,7 @@ def export_analysis_report_html(
     excl_list: list[tuple[float, float]] = ctx["excluded_regions"]
     excl_text = ", ".join(f"{lo:.2f}°–{hi:.2f}°" for lo, hi in excl_list) if excl_list else "Нет"
     mode_label = "Le Bail (бесструктурный)" if result.mode == "lebail" else "Полный метод Ритвельда"
-    conv_ok = bool(m.converged and (m.max_shift_esd is None or m.max_shift_esd <= 0.1))
+    conv_ok = bool(m.converged and (m.max_shift_esd is None or abs(m.max_shift_esd) <= 0.1))
 
     phase_records = _format_phase_report_records(result)
     if phase_records:
@@ -1204,7 +1214,7 @@ def export_analysis_report_html(
 <html lang="ru">
 <head>
 <meta charset="utf-8">
-<title>RietveldPilot — Отчёт: {html.escape(ctx['sample_name'])}</title>
+<title>{html.escape(APP_NAME)} — Отчёт: {html.escape(ctx['sample_name'])}</title>
 <style>
   @page {{ margin: 14mm; size: A4; }}
   * {{ box-sizing: border-box; }}
@@ -1281,14 +1291,14 @@ def export_analysis_report_html(
       <h1>Отчёт по рентгеноструктурному анализу: {html.escape(ctx['sample_name'])}</h1>
       <div class="sub">Сессия: <span class="mono">{html.escape(ctx['session_name'])}</span> · Режим: {html.escape(mode_label)} · Шаг #{result.step_id}: {html.escape(result.description)}</div>
     </div>
-    <div class="sub">RietveldPilot (GSAS-II)<br>{html.escape(ctx['generated_at'])}</div>
+    <div class="sub">{html.escape(APP_NAME)} v{html.escape(APP_VERSION)} (GSAS-II)<br>{html.escape(ctx['generated_at'])}</div>
   </div>
 
   <div class="kpi-grid">
     <div class="kpi"><div class="kpi-label">R_wp</div><div class="kpi-val">{f"{m.rwp:.2f}%" if m.rwp is not None else "—"}</div></div>
     <div class="kpi"><div class="kpi-label">R_p / R_exp</div><div class="kpi-val">{f"{m.rp:.2f}%" if m.rp is not None else "—"} / {f"{m.rexp:.2f}%" if m.rexp is not None else "—"}</div></div>
     <div class="kpi"><div class="kpi-label">GOF / χ²</div><div class="kpi-val">{f"{m.gof:.3f}" if m.gof is not None else "—"} / {f"{m.chi2:.3f}" if m.chi2 is not None else "—"}</div></div>
-    <div class="kpi"><div class="kpi-label">Max Δ/σ</div><div class="kpi-val">{f"{m.max_shift_esd:.3f}" if m.max_shift_esd is not None else "—"}</div></div>
+    <div class="kpi"><div class="kpi-label">Max Δ/σ</div><div class="kpi-val">{f"{abs(m.max_shift_esd):.3f}" if m.max_shift_esd is not None else "—"}</div></div>
     <div class="kpi"><div class="kpi-label">Сходимость</div><div class="kpi-val">{"Да" if conv_ok else "Нет"}</div></div>
   </div>
 
@@ -1304,7 +1314,7 @@ def export_analysis_report_html(
         <tr><th>Диапазон 2θ</th><td>{result.limits[0]:.2f}° — {result.limits[1]:.2f}°</td><th>Исключённые области</th><td>{html.escape(excl_text)}</td></tr>
         <tr><th>N_obs / N_vars</th><td>{m.n_obs} / {m.n_vars}</td><th>Damping</th><td class="mono">{result.damping:.2f}</td></tr>
         <tr><th>Zero-shift (°)</th><td class="mono">{html.escape(_format_param_value(result.zero, 4))}</td><th>Sample disp. ({html.escape(result.sample_displacement_key)}, мкм)</th><td class="mono">{html.escape(_format_param_value(result.sample_displacement, 2))}</td></tr>
-        <tr><th>Transparency</th><td class="mono">{html.escape(_format_param_value(result.transparency, 4))}</td><th>Асимметрия SH/L</th><td class="mono">{html.escape(_format_param_value(result.sh_l, 4))}</td></tr>
+        <tr><th>Transparency (см, 1/μ_eff; μ_eff в см⁻¹)</th><td class="mono">{html.escape(_format_param_value(result.transparency, 4))}</td><th>Асимметрия SH/L</th><td class="mono">{html.escape(_format_param_value(result.sh_l, 4))}</td></tr>
       </tbody>
     </table>
   </div>
@@ -1369,7 +1379,7 @@ def export_phase_cifs(
     return exported
 
 
-def export_article_bundle(
+def build_export_bundle_artifacts(
     session: RietveldSession,
     result: RefinementResult,
     output_zip_path: Optional[Path] = None,
@@ -1379,8 +1389,8 @@ def export_article_bundle(
     show_background: bool = True,
     show_metrics_box: bool = True,
     issues: Optional[list[DiagnosticIssue]] = None,
-) -> bytes:
-    """Собирает единый ZIP-архив «Пакет для статьи» (PNG, SVG, CSV, MD, TEX, HTML отчёт, кривые, GPX, CIF)."""
+) -> dict[str, Any]:
+    """За один проход формирует все артефакты экспорта (PNG, SVG, таблицы, отчёты, GPX, CIF) и ZIP."""
     sample_name = (
         session.diffraction_data.sample_name
         if session.diffraction_data is not None
@@ -1412,11 +1422,16 @@ def export_article_bundle(
 
     rows = build_summary_rows(result, sample_name=sample_name, radiation=radiation)
     csv_bytes = export_summary_csv(rows)
-    md_text = export_summary_markdown(rows)
-    tex_text = export_summary_latex(rows)
+    md_bytes = export_summary_markdown(rows).encode("utf-8")
+    tex_bytes = export_summary_latex(rows).encode("utf-8")
+
+    atom_rows = build_atoms_rows(result, active_only=True)
+    atoms_csv_bytes = export_atoms_csv(atom_rows) if atom_rows else b""
+    atoms_tex_bytes = export_atoms_latex(atom_rows).encode("utf-8") if atom_rows else b""
+
     fit_curves_bytes = export_fit_curves_csv(result)
-    report_md = export_analysis_report_markdown(session, result, issues=issues)
-    report_html = export_analysis_report_html(
+    report_md_bytes = export_analysis_report_markdown(session, result, issues=issues).encode("utf-8")
+    report_html_bytes = export_analysis_report_html(
         session,
         result,
         issues=issues,
@@ -1435,21 +1450,23 @@ def export_article_bundle(
 
     try:
         gpx_file = session.export_gpx_path()
+        gpx_bytes = gpx_file.read_bytes()
         cif_files = export_phase_cifs(session, bundle_dir, active_only=True)
+        cif_bytes_map: dict[str, bytes] = {p.name: p.read_bytes() for p in cif_files.values()}
 
         zip_buf = io.BytesIO()
         with zipfile.ZipFile(zip_buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
             zf.writestr(f"plot_{int(dpi)}dpi.png", png_bytes)
             zf.writestr("plot.svg", svg_bytes)
             zf.writestr("summary.csv", csv_bytes)
-            zf.writestr("summary.md", md_text.encode("utf-8"))
-            zf.writestr("summary.tex", tex_text.encode("utf-8"))
+            zf.writestr("summary.md", md_bytes)
+            zf.writestr("summary.tex", tex_bytes)
             zf.writestr("fit_curves.csv", fit_curves_bytes)
-            zf.writestr("report.md", report_md.encode("utf-8"))
-            zf.writestr("report.html", report_html)
-            zf.write(gpx_file, arcname="project.gpx")
-            for cif_path in cif_files.values():
-                zf.write(cif_path, arcname=cif_path.name)
+            zf.writestr("report.md", report_md_bytes)
+            zf.writestr("report.html", report_html_bytes)
+            zf.writestr("project.gpx", gpx_bytes)
+            for cif_name, cif_data in cif_bytes_map.items():
+                zf.writestr(cif_name, cif_data)
             for ph in result.phases.values():
                 if not ph.active or not ph.atoms:
                     continue
@@ -1476,4 +1493,45 @@ def export_article_bundle(
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_bytes(zip_bytes)
 
-    return zip_bytes
+    return {
+        "dpi": int(dpi),
+        "png": png_bytes,
+        "svg": svg_bytes,
+        "csv": csv_bytes,
+        "md": md_bytes,
+        "tex": tex_bytes,
+        "atoms_csv": atoms_csv_bytes,
+        "atoms_tex": atoms_tex_bytes,
+        "fit_curves_csv": fit_curves_bytes,
+        "report_md": report_md_bytes,
+        "report_html": report_html_bytes,
+        "gpx": gpx_bytes,
+        "cifs": cif_bytes_map,
+        "zip": zip_bytes,
+    }
+
+
+def export_article_bundle(
+    session: RietveldSession,
+    result: RefinementResult,
+    output_zip_path: Optional[Path] = None,
+    dpi: int = 300,
+    style: str = "iucr",
+    two_theta_range: Optional[tuple[float, float]] = None,
+    show_background: bool = True,
+    show_metrics_box: bool = True,
+    issues: Optional[list[DiagnosticIssue]] = None,
+) -> bytes:
+    """Собирает единый ZIP-архив «Пакет для статьи» (PNG, SVG, CSV, MD, TEX, HTML отчёт, кривые, GPX, CIF)."""
+    artifacts = build_export_bundle_artifacts(
+        session=session,
+        result=result,
+        output_zip_path=output_zip_path,
+        dpi=dpi,
+        style=style,
+        two_theta_range=two_theta_range,
+        show_background=show_background,
+        show_metrics_box=show_metrics_box,
+        issues=issues,
+    )
+    return bytes(artifacts["zip"])

@@ -1,4 +1,4 @@
-"""Переиспользуемые научные UI-компоненты для RietveldPilot (Streamlit + shadcn/ui)."""
+"""Переиспользуемые научные UI-компоненты для Diffracta (Streamlit + shadcn/ui)."""
 
 from __future__ import annotations
 
@@ -201,18 +201,39 @@ def render_kpi_row(
             )
         elif len(active_phases) == 1:
             ph = active_phases[0]
-            a_esd = ph.cell.a.esd if (ph.cell.a.refined and ph.cell.a.esd) else None
-            a_fmt = format_val_esd(ph.cell.a.value, a_esd, fixed_suffix=not ph.cell.a.refined)
+            c = ph.cell
             size_nm = ph.size.value * 1000.0
             size_esd_nm = ph.size.esd * 1000.0 if (ph.size.refined and ph.size.esd) else None
             size_fmt = format_val_esd(size_nm, size_esd_nm, fixed_suffix=not ph.size.refined, fixed_decimals=1)
-            _render_kpi_card(
-                f"Ячейка a ({ph.name})",
-                severity_badge_html("NEUTRAL", ph.space_group, theme=theme),
-                f"{html.escape(a_fmt)} Å",
-                f"ОКР = {html.escape(size_fmt)} нм",
-                f"Zero = {current.zero.value:+.3f}°",
+            is_cubic = (
+                abs(c.a.value - c.b.value) < 1e-3
+                and abs(c.a.value - c.c.value) < 1e-3
+                and abs(c.alpha.value - 90.0) < 0.05
+                and abs(c.beta.value - 90.0) < 0.05
+                and abs(c.gamma.value - 90.0) < 0.05
             )
+            if is_cubic:
+                a_esd = c.a.esd if (c.a.refined and c.a.esd) else None
+                a_fmt = format_val_esd(c.a.value, a_esd, fixed_suffix=not c.a.refined)
+                _render_kpi_card(
+                    f"Ячейка a ({ph.name})",
+                    severity_badge_html("NEUTRAL", ph.space_group, theme=theme),
+                    f"{html.escape(a_fmt)} Å",
+                    f"ОКР = {html.escape(size_fmt)} нм",
+                    f"Zero = {current.zero.value:+.3f}°",
+                )
+            else:
+                v_esd = c.volume.esd if (c.volume.refined and c.volume.esd) else None
+                v_fmt = format_val_esd(
+                    c.volume.value, v_esd, fixed_suffix=not c.volume.refined, fixed_decimals=2
+                )
+                _render_kpi_card(
+                    f"Объём V ({ph.name})",
+                    severity_badge_html("NEUTRAL", ph.space_group, theme=theme),
+                    f"{html.escape(v_fmt)} Å³",
+                    f"a={c.a.value:.3f} · b={c.b.value:.3f} · c={c.c.value:.3f} Å",
+                    f"ОКР = {html.escape(size_fmt)} нм · Zero = {current.zero.value:+.3f}°",
+                )
         else:
             qpa_parts = []
             for ph in active_phases[:3]:
@@ -325,6 +346,10 @@ def render_atoms_editor(
         render_param_help("atom_uiso", label="Uiso ?")
 
     is_coupled_active = session.has_coupled_uiso_constraint(phase_name)
+    had_equiv = is_coupled_active
+    equiv_notice = st.session_state.pop("rp_atom_equiv_notice", None)
+    if equiv_notice:
+        st.info(equiv_notice)
     if is_coupled_active:
         st.markdown(
             f'{severity_badge_html("INFO", f"Активен связанный общий U_iso (Equiv) для {phase_name}", theme=theme)}',
@@ -471,6 +496,12 @@ def render_atoms_editor(
                 refine_xyz=bool(row["XYZ"]),
                 refine_u=bool(row["U_iso"]),
                 refine_frac=bool(row["Frac"]),
+            )
+        if had_equiv and not session.has_coupled_uiso_constraint(phase_name):
+            st.session_state["rp_atom_equiv_notice"] = (
+                f"Снятие флага U_iso у части атомов фазы «{phase_name}» автоматически "
+                "разорвало связанное ограничение Equiv (общий U_iso), чтобы избежать конфликта "
+                "ограничений GSAS-II. При необходимости включите «Общий U_iso (Equiv)» заново."
             )
         st.success("Флаги уточнения атомов обновлены. Нажмите «▶ Запустить уточнение» в сайдбаре.")
         return True
@@ -662,13 +693,16 @@ def render_phase_screening_and_texture_tab(
 
     with col_peaks:
         st.markdown("**Поиск пиков эксперимента и фазовый скрининг**")
+        if "pk_prom_sigma" not in st.session_state:
+            st.session_state["pk_prom_sigma"] = 5.0
+        if "pk_match_tol" not in st.session_state:
+            st.session_state["pk_match_tol"] = 0.25
         c_p1, c_p2, c_p3 = st.columns([0.34, 0.34, 0.32], vertical_alignment="bottom")
         with c_p1:
             st.number_input(
                 "Порог пиков (σ)",
                 min_value=2.0,
                 max_value=20.0,
-                value=float(st.session_state.get("pk_prom_sigma", 5.0)),
                 step=0.5,
                 format="%.1f",
                 key="pk_prom_sigma",
@@ -678,7 +712,6 @@ def render_phase_screening_and_texture_tab(
                 "Окно сопост. (°)",
                 min_value=0.05,
                 max_value=1.0,
-                value=float(st.session_state.get("pk_match_tol", 0.25)),
                 step=0.05,
                 format="%.2f",
                 key="pk_match_tol",

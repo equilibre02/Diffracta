@@ -1,4 +1,4 @@
-"""RietveldPilot — интерактивное приложение для полнопрофильного уточнения PXRD (GSAS-II)."""
+"""Diffracta — интерактивное приложение для полнопрофильного уточнения PXRD (GSAS-II)."""
 
 from __future__ import annotations
 
@@ -22,8 +22,10 @@ if os.name == "nt":
 
 import streamlit as st
 
+from core.version import APP_NAME, APP_TAGLINE, APP_VERSION
+
 st.set_page_config(
-    page_title="RietveldPilot — PXRD Уточнение (GSAS-II)",
+    page_title=f"{APP_NAME} — {APP_TAGLINE}",
     page_icon="🔬",
     layout="wide",
     initial_sidebar_state="expanded",
@@ -45,7 +47,7 @@ from ui.styles import THEME_LABELS, inject_custom_css, severity_badge_html
 
 
 def main() -> None:
-    """Точка входа веб-приложения RietveldPilot."""
+    """Точка входа веб-приложения Diffracta."""
     init_state()
 
     cur_theme: str = st.session_state["rp_theme"]
@@ -83,7 +85,7 @@ def main() -> None:
             f"""
             <div class="rp-header">
                 <div>
-                    <div class="rp-brand-title">RietveldPilot <span style="font-weight:400;color:var(--rp-muted);">· {html.escape(sample_label)}</span></div>
+                    <div class="rp-brand-title">{html.escape(APP_NAME)} <span class="rp-pill-neutral" style="font-size:0.72rem;vertical-align:middle;margin-left:4px;">v{html.escape(APP_VERSION)}</span> <span style="font-weight:400;color:var(--rp-muted);">· {html.escape(sample_label)}</span></div>
                     <div class="rp-brand-sub">Сессия: <span class="rp-mono">{html.escape(sess.session_name)}</span> · Движок: GSASIIscriptable</div>
                 </div>
                 <div style="display:flex;gap:8px;align-items:center;">
@@ -136,8 +138,8 @@ def main() -> None:
                         Загрузите экспериментальную дифрактограмму или откройте сохранённую сессию слева
                     </div>
                     <div style="font-size:0.86rem;color:var(--rp-muted);">
-                        Поддерживаются сырые файлы <b>.txt</b> дифрактометра ДРОН-8Т, файлы <b>.dat</b> (FullProf, GSAS, табличные), <b>.xy / .xye</b> и приборные <b>.irf / .instprm</b>.<br>
-                        Для быстрого старта нажмите <b>«⚡ Загрузить демо-образец ZIF-8 3.1»</b> на Шаге 1.
+                        Поддерживаются экспериментальные файлы <b>.txt</b>, <b>.dat</b> (FullProf, GSAS, табличные), <b>.xy / .xye</b>, приборные <b>.irf / .instprm</b> и кристаллические модели <b>.cif</b>.<br>
+                        Начните с <b>Шага 1</b> в боковой панели: загрузите дифрактограмму, выберите излучение и приборный профиль.
                     </div>
                 </div>
                 """,

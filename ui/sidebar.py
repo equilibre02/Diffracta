@@ -1,4 +1,4 @@
-"""Левая панель управления (Guided Wizard) для RietveldPilot."""
+"""Левая панель управления (Guided Wizard) для Diffracta."""
 
 from __future__ import annotations
 
@@ -11,35 +11,24 @@ import streamlit as st
 from core.diagnostics import analyze_refinement
 from core.dron_parser import (
     DEFAULT_INSTRUMENTS_DIR,
-    DEFAULT_SAMPLES_DIR,
     DEFAULT_WORKSPACE_DIR,
     RADIATION_PRESET_LABELS,
     RADIATION_PRESETS,
     RadiationMetadata,
 )
-from core.exporter import (
-    build_atoms_rows,
-    build_summary_rows,
-    export_analysis_report_html,
-    export_analysis_report_markdown,
-    export_article_bundle,
-    export_atoms_csv,
-    export_atoms_latex,
-    export_fit_curves_csv,
-    export_gpx_copy,
-    export_phase_cifs,
-    export_publication_plot,
-    export_summary_csv,
-    export_summary_latex,
-)
+from core.exporter import build_export_bundle_artifacts
 from core.gsas_engine import (
+    GEOMETRY_OPTIONS,
     RefinementError,
     RefinementResult,
     RietveldSession,
     list_saved_sessions,
 )
+from core.version import APP_NAME, APP_VERSION
 from ui.components import render_label_with_help, render_param_help
 from ui.styles import brand_logo_svg
+
+NO_IRF_OPTION: str = "Без файла .irf (базовый профиль)"
 
 WIZARD_STEPS: tuple[str, ...] = (
     "1. Данные и фон",
@@ -68,7 +57,7 @@ def _clamp_int(value: int, lo: int, hi: int) -> int:
 
 
 def init_state() -> None:
-    """Инициализирует ключи состояния Streamlit для сессии RietveldPilot."""
+    """Инициализирует ключи состояния Streamlit для сессии Diffracta."""
     if "rp_theme" not in st.session_state:
         st.session_state["rp_theme"] = "dark"
     if "rp_session_name" not in st.session_state:
@@ -94,6 +83,12 @@ def init_state() -> None:
         st.session_state["rp_quick_report_cache"] = None
     if "rp_peaks_cache" not in st.session_state:
         st.session_state["rp_peaks_cache"] = None
+    if "pk_prom_sigma" not in st.session_state:
+        st.session_state["pk_prom_sigma"] = 5.0
+    if "pk_match_tol" not in st.session_state:
+        st.session_state["pk_match_tol"] = 0.25
+    if "rp_atom_equiv_notice" not in st.session_state:
+        st.session_state["rp_atom_equiv_notice"] = None
 
 
 def bump_state_version() -> None:
@@ -159,38 +154,6 @@ def import_external_gpx(uploaded_gpx: Any, target_session_name: Optional[str] = 
         st.session_state["rp_last_error"] = (f"Ошибка импорта .gpx: {exc}", "")
 
 
-def load_demo_sample() -> None:
-    demo_txt = DEFAULT_SAMPLES_DIR / "ZIF-8 3.1.txt"
-    demo_irf = DEFAULT_INSTRUMENTS_DIR / "Al2O3_250mkm.irf"
-    demo_cif = DEFAULT_SAMPLES_DIR / "zif-8.cif"
-
-    if not demo_txt.exists() or not demo_cif.exists():
-        st.session_state["rp_last_error"] = (
-            "Демо-файлы не найдены в data/samples/ (ожидаются ZIF-8 3.1.txt и zif-8.cif).",
-            "",
-        )
-        return
-
-    sess = RietveldSession(
-        session_name=st.session_state["rp_session_name"],
-        workspace_root=DEFAULT_WORKSPACE_DIR,
-    )
-    sess.load_data(
-        data_path=demo_txt,
-        irf_path=demo_irf if demo_irf.exists() else None,
-        max_cycles=5,
-    )
-    sess.add_phase(demo_cif, name="ZIF-8")
-    sess.set_background(n_coeffs=8, refine=True)
-
-    st.session_state["rp_session"] = sess
-    st.session_state["rp_result"] = None
-    st.session_state["rp_prev_result"] = None
-    st.session_state["rp_issues"] = []
-    st.session_state["rp_last_error"] = None
-    bump_state_version()
-
-
 def run_refinement_step(description: str, max_cycles: int, damping: float = 0.0) -> None:
     sess: RietveldSession = st.session_state["rp_session"]
     prev_res: Optional[RefinementResult] = st.session_state.get("rp_result")
@@ -247,7 +210,7 @@ def _get_live_snapshot(sess: RietveldSession) -> Optional[RefinementResult]:
 
 
 def render_sidebar(sess: RietveldSession) -> None:
-    """Рендерит левую панель управления RietveldPilot."""
+    """Рендерит левую панель управления Diffracta."""
     v = st.session_state["rp_state_version"]
 
     with st.sidebar:
@@ -256,8 +219,8 @@ def render_sidebar(sess: RietveldSession) -> None:
             <div class="rp-sidebar-brand">
                 {brand_logo_svg(18)}
                 <div>
-                    <div class="rp-sidebar-brand-title">RietveldPilot</div>
-                    <div class="rp-sidebar-brand-sub">PXRD Уточнение · GSAS-II</div>
+                    <div class="rp-sidebar-brand-title">{APP_NAME}</div>
+                    <div class="rp-sidebar-brand-sub">v{APP_VERSION} · PXRD (GSAS-II)</div>
                 </div>
             </div>
             """,
@@ -341,15 +304,6 @@ def render_sidebar(sess: RietveldSession) -> None:
         # ШАГ 1: Данные, прибор и фон
         # ------------------------------------------------------------------
         if wizard_step == WIZARD_STEPS[0]:
-            if st.button(
-                "⚡ Загрузить демо-образец ZIF-8 3.1",
-                key="btn_load_demo",
-                type="secondary",
-                width="stretch",
-            ):
-                load_demo_sample()
-                st.rerun()
-
             up_data = st.file_uploader(
                 "Дифрактограмма (.txt, .dat, .xy, .xye)",
                 type=["txt", "dat", "xy", "xye"],
@@ -410,9 +364,9 @@ def render_sidebar(sess: RietveldSession) -> None:
                 if DEFAULT_INSTRUMENTS_DIR.exists()
                 else []
             )
-            preset_names = [p.name for p in irf_presets] + ["Cu Kα (базовый по умолчанию)"]
+            preset_names = [p.name for p in irf_presets] + [NO_IRF_OPTION]
             chosen_preset = st.selectbox(
-                "Приборный файл .irf из data/instruments/",
+                "Приборный профиль (.irf)",
                 preset_names,
                 key="sel_irf_preset",
             )
@@ -431,12 +385,16 @@ def render_sidebar(sess: RietveldSession) -> None:
                 saved_data = _save_uploaded_file(up_data, uploads_dir)
                 irf_path: Optional[Path] = None
                 instprm_path: Optional[Path] = None
+                use_default_irf = True
                 if up_inst is not None:
                     saved_inst = _save_uploaded_file(up_inst, uploads_dir)
                     if saved_inst.suffix.lower() == ".instprm":
                         instprm_path = saved_inst
                     else:
                         irf_path = saved_inst
+                elif chosen_preset == NO_IRF_OPTION:
+                    irf_path = None
+                    use_default_irf = False
                 else:
                     match_irf = next((p for p in irf_presets if p.name == chosen_preset), None)
                     irf_path = match_irf
@@ -448,6 +406,7 @@ def render_sidebar(sess: RietveldSession) -> None:
                         instprm_path=instprm_path,
                         max_cycles=5,
                         radiation_override=rad_override,
+                        use_default_irf=use_default_irf,
                     )
                     st.session_state["rp_result"] = None
                     st.session_state["rp_prev_result"] = None
@@ -485,6 +444,7 @@ def render_sidebar(sess: RietveldSession) -> None:
                 )
                 if abs(lim_lo - cur_lo) > 1e-4 or abs(lim_hi - cur_hi) > 1e-4:
                     sess.set_limits(lim_lo, lim_hi)
+                    sess.save_state()
 
                 render_label_with_help("Фон Чебышева", "background_chebyshev")
                 bkg_cfg = sess.get_background_settings()
@@ -503,6 +463,7 @@ def render_sidebar(sess: RietveldSession) -> None:
                 )
                 if n_coeffs != cur_bkg_n or ref_bkg != bool(bkg_cfg["refine"]):
                     sess.set_background(n_coeffs=n_coeffs, refine=ref_bkg)
+                    sess.save_state()
 
                 render_label_with_help("Фоновые пики (аморфное гало)", "background_peaks")
                 with st.expander("Настройка фоновых пиков", expanded=False):
@@ -547,6 +508,7 @@ def render_sidebar(sess: RietveldSession) -> None:
                         r_s = c3.checkbox("Шир", value=bpk.refine_sig, key=f"bp_rs_{bpk.index}_v{v}")
                         if (r_p, r_i, r_s) != (bpk.refine_pos, bpk.refine_int, bpk.refine_sig):
                             sess.set_background_peak_flags(bpk.index, refine_pos=r_p, refine_int=r_i, refine_sig=r_s)
+                            sess.save_state()
                         if c4.button("🗑", key=f"bp_del_{bpk.index}_v{v}"):
                             sess.remove_background_peak(bpk.index)
                             bump_state_version()
@@ -617,19 +579,6 @@ def render_sidebar(sess: RietveldSession) -> None:
                     bump_state_version()
                     st.rerun()
 
-                sample_cifs = sorted(DEFAULT_SAMPLES_DIR.glob("*.cif")) if DEFAULT_SAMPLES_DIR.exists() else []
-                if sample_cifs:
-                    sel_sample_cif = st.selectbox(
-                        "Или выбрать .cif из data/samples/",
-                        [p.name for p in sample_cifs],
-                        key="sel_sample_cif",
-                    )
-                    if st.button("➕ Подключить .cif из data/samples", key="btn_add_sample_cif", width="stretch"):
-                        cif_match = next(p for p in sample_cifs if p.name == sel_sample_cif)
-                        sess.add_phase(cif_match)
-                        bump_state_version()
-                        st.rerun()
-
                 phase_names = sess.get_phase_names()
                 active_names = sess.get_phase_names(active_only=True)
                 snap = _get_live_snapshot(sess)
@@ -674,6 +623,7 @@ def render_sidebar(sess: RietveldSession) -> None:
                         )
                         if new_scale_ref != cur_scale_ref:
                             sess.set_scale_refinement(new_scale_ref)
+                            sess.save_state()
 
                     render_label_with_help("Параметры элементарной ячейки (Cell)", "cell")
                     for pname in active_names:
@@ -686,37 +636,123 @@ def render_sidebar(sess: RietveldSession) -> None:
                         )
                         if new_cell_ref != cur_cell_ref:
                             sess.set_cell_refinement(new_cell_ref, phase_name=pname)
+                            sess.save_state()
 
-                    render_label_with_help("Нулевой сдвиг (Zero-shift)", "zero_shift")
-                    cur_zero_ref = bool(snap.zero.refined) if snap else False
-                    new_zero_ref = st.checkbox(
-                        "Уточнять Zero-shift (рекомендуется для параллельного пучка)",
-                        value=cur_zero_ref,
-                        key=f"chk_zero_v{v}",
+                    st.markdown("**Геометрия дифрактометра**")
+                    cur_geom = sess.get_sample_geometry()
+                    geom_keys = list(GEOMETRY_OPTIONS.keys())
+                    chosen_geom = st.selectbox(
+                        "Геометрия съёмки",
+                        options=geom_keys,
+                        format_func=lambda k: GEOMETRY_OPTIONS[k],
+                        index=geom_keys.index(cur_geom) if cur_geom in geom_keys else 0,
+                        key=f"sel_geometry_v{v}",
                     )
-                    if new_zero_ref != cur_zero_ref:
-                        sess.set_zero_shift(new_zero_ref)
+                    if chosen_geom != cur_geom:
+                        sess.set_sample_geometry(chosen_geom)
+                        bump_state_version()
+                        st.rerun()
 
-                    with st.expander("Расширенные параметры: геометрия Брэгга–Брентано", expanded=False):
+                    cur_zero_ref = bool(snap.zero.refined) if snap else False
+                    cur_disp_ref = bool(snap.sample_displacement.refined) if snap else False
+                    cur_tr_ref = bool(snap.transparency.refined) if (snap and snap.transparency) else False
+
+                    if chosen_geom == "parallel_beam":
+                        render_label_with_help("Нулевой сдвиг (Zero-shift)", "zero_shift")
+                        new_zero_ref = st.checkbox(
+                            "Уточнять Zero-shift (рекомендуется для параллельного пучка)",
+                            value=cur_zero_ref,
+                            key=f"chk_zero_v{v}",
+                        )
+                        if new_zero_ref != cur_zero_ref:
+                            sess.set_zero_shift(new_zero_ref)
+                            sess.save_state()
+
+                        with st.expander("Доп. поправки (для фокусирующей геометрии)", expanded=False):
+                            st.caption("Для параллельного пучка смещение образца и прозрачность обычно выключены.")
+                            render_label_with_help("Смещение образца (Sample displacement)", "sample_displacement")
+                            new_disp_ref = st.checkbox(
+                                "Уточнять Sample displacement (Shift)",
+                                value=cur_disp_ref,
+                                key=f"chk_disp_v{v}",
+                            )
+                            if new_disp_ref != cur_disp_ref:
+                                sess.set_sample_displacement(new_disp_ref)
+                                sess.save_state()
+
+                            render_label_with_help("Прозрачность образца (Transparency)", "transparency")
+                            new_tr_ref = st.checkbox(
+                                "Уточнять Transparency (см, 1/μ_eff)",
+                                value=cur_tr_ref,
+                                key=f"chk_transp_v{v}",
+                            )
+                            if new_tr_ref != cur_tr_ref:
+                                sess.set_transparency(new_tr_ref)
+                                sess.save_state()
+
+                    elif chosen_geom == "bragg_brentano":
                         render_label_with_help("Смещение образца (Sample displacement)", "sample_displacement")
-                        cur_disp_ref = bool(snap.sample_displacement.refined) if snap else False
                         new_disp_ref = st.checkbox(
-                            "Уточнять Sample displacement (выкл. для параллельного пучка)",
+                            "Уточнять Sample displacement / Shift (рекомендуется для Брэгга–Брентано)",
                             value=cur_disp_ref,
                             key=f"chk_disp_v{v}",
                         )
                         if new_disp_ref != cur_disp_ref:
                             sess.set_sample_displacement(new_disp_ref)
+                            sess.save_state()
 
                         render_label_with_help("Прозрачность образца (Transparency)", "transparency")
-                        cur_tr_ref = bool(snap.transparency.refined) if (snap and snap.transparency) else False
                         new_tr_ref = st.checkbox(
-                            "Уточнять Transparency (для слабопоглощающих образцов)",
+                            "Уточнять Transparency (см, 1/μ_eff; для слабопоглощающих образцов)",
                             value=cur_tr_ref,
                             key=f"chk_transp_v{v}",
                         )
                         if new_tr_ref != cur_tr_ref:
                             sess.set_transparency(new_tr_ref)
+                            sess.save_state()
+
+                        render_label_with_help("Нулевой сдвиг (Zero-shift)", "zero_shift")
+                        new_zero_ref = st.checkbox(
+                            "Уточнять Zero-shift (осторожно: коррелирует с Shift)",
+                            value=cur_zero_ref,
+                            key=f"chk_zero_v{v}",
+                        )
+                        if new_zero_ref != cur_zero_ref:
+                            sess.set_zero_shift(new_zero_ref)
+                            sess.save_state()
+
+                    else:  # debye_scherrer
+                        render_label_with_help("Нулевой сдвиг (Zero-shift)", "zero_shift")
+                        new_zero_ref = st.checkbox(
+                            "Уточнять Zero-shift",
+                            value=cur_zero_ref,
+                            key=f"chk_zero_v{v}",
+                        )
+                        if new_zero_ref != cur_zero_ref:
+                            sess.set_zero_shift(new_zero_ref)
+                            sess.save_state()
+
+                        render_label_with_help("Смещение капилляра (DisplaceX)", "sample_displacement")
+                        new_disp_ref = st.checkbox(
+                            "Уточнять смещение капилляра (DisplaceX)",
+                            value=cur_disp_ref,
+                            key=f"chk_disp_v{v}",
+                        )
+                        if new_disp_ref != cur_disp_ref:
+                            sess.set_sample_displacement(new_disp_ref)
+                            sess.save_state()
+
+                        with st.expander("Доп. поправки (плоский образец)", expanded=False):
+                            st.caption("Поправка Transparency для плоской пластины обычно не используется в капилляре.")
+                            render_label_with_help("Прозрачность образца (Transparency)", "transparency")
+                            new_tr_ref = st.checkbox(
+                                "Уточнять Transparency (см, 1/μ_eff)",
+                                value=cur_tr_ref,
+                                key=f"chk_transp_v{v}",
+                            )
+                            if new_tr_ref != cur_tr_ref:
+                                sess.set_transparency(new_tr_ref)
+                                sess.save_state()
 
         # ------------------------------------------------------------------
         # ШАГ 3: Профиль пиков
@@ -765,6 +801,7 @@ def render_sidebar(sess: RietveldSession) -> None:
                             refine_size=new_size_ref,
                             size_value=new_size_val if size_changed else None,
                         )
+                        sess.save_state()
 
                     render_label_with_help("Микродеформации (Mustrain)", "mustrain")
                     cur_ms_ref = bool(ph_snap.mustrain.refined)
@@ -791,6 +828,7 @@ def render_sidebar(sess: RietveldSession) -> None:
                             refine_mustrain=new_ms_ref,
                             mustrain_value=new_ms_val if ms_changed else None,
                         )
+                        sess.save_state()
 
                 render_label_with_help("Асимметрия пиков (SH/L)", "sh_l")
                 cur_shl_ref = bool(snap.sh_l.refined) if snap else False
@@ -801,6 +839,7 @@ def render_sidebar(sess: RietveldSession) -> None:
                 )
                 if new_shl_ref != cur_shl_ref:
                     sess.set_profile_refinement(refine_shl=new_shl_ref)
+                    sess.save_state()
 
                 with st.expander("Расширенные параметры: инструментальный профиль (U, V, W, X, Y)", expanded=False):
                     render_label_with_help("Инструментальные U, V, W, X, Y", "instrument_uvwxy")
@@ -821,6 +860,7 @@ def render_sidebar(sess: RietveldSession) -> None:
                                 updates[p_key] = new_f
                     if updates:
                         sess.set_instrument_profile_refinement(**updates)
+                        sess.save_state()
 
         # ------------------------------------------------------------------
         # ШАГ 4: Структура и текстура
@@ -860,6 +900,7 @@ def render_sidebar(sess: RietveldSession) -> None:
                                 refine=new_md_ref,
                                 hkl=new_hkl,
                             )
+                            sess.save_state()
 
                 st.divider()
                 render_label_with_help("Групповое уточнение U_iso (B_overall)", "atom_uiso")
@@ -928,72 +969,18 @@ def render_sidebar(sess: RietveldSession) -> None:
                 exp_show_metrics = st.checkbox("Показывать блок метрик", value=True, key="exp_show_metrics")
 
                 if st.button("📦 Подготовить файлы экспорта", key="btn_prepare_export", type="secondary", width="stretch"):
-                    sample_name = sess.diffraction_data.sample_name if sess.diffraction_data else None
-                    radiation = sess.diffraction_data.radiation if sess.diffraction_data else None
                     crop = exp_range if (abs(exp_range[0] - lo_lim) > 1e-3 or abs(exp_range[1] - hi_lim) > 1e-3) else None
-
-                    png_bytes = export_publication_plot(
-                        cur_res, fmt="png", dpi=int(exp_dpi), style=exp_style,
-                        two_theta_range=crop, show_background=exp_show_bkg, show_metrics_box=exp_show_metrics,
-                    )
-                    svg_bytes = export_publication_plot(
-                        cur_res, fmt="svg", style=exp_style,
-                        two_theta_range=crop, show_background=exp_show_bkg, show_metrics_box=exp_show_metrics,
-                    )
-                    rows = build_summary_rows(cur_res, sample_name=sample_name, radiation=radiation)
-                    csv_bytes = export_summary_csv(rows)
-                    tex_text = export_summary_latex(rows)
-
-                    atom_rows = build_atoms_rows(cur_res, active_only=True)
-                    atoms_csv_bytes = export_atoms_csv(atom_rows) if atom_rows else b""
-                    atoms_tex_bytes = export_atoms_latex(atom_rows).encode("utf-8") if atom_rows else b""
-
                     cur_issues = st.session_state.get("rp_issues") or analyze_refinement(cur_res)
-                    fit_curves_bytes = export_fit_curves_csv(cur_res)
-                    report_md_bytes = export_analysis_report_markdown(
-                        sess,
-                        cur_res,
-                        issues=cur_issues,
-                    ).encode("utf-8")
-                    report_html_bytes = export_analysis_report_html(
-                        sess,
-                        cur_res,
-                        issues=cur_issues,
-                        plot_png_bytes=png_bytes,
+                    st.session_state["rp_export_cache"] = build_export_bundle_artifacts(
+                        session=sess,
+                        result=cur_res,
                         dpi=int(exp_dpi),
                         style=exp_style,
                         two_theta_range=crop,
                         show_background=exp_show_bkg,
                         show_metrics_box=exp_show_metrics,
-                    )
-
-                    exp_tmp = sess.session_dir / "_ui_export"
-                    gpx_copy = export_gpx_copy(sess, exp_tmp / "project.gpx")
-                    gpx_bytes = gpx_copy.read_bytes()
-                    cif_paths = export_phase_cifs(sess, exp_tmp, active_only=True)
-                    cif_bytes_map = {p.name: p.read_bytes() for p in cif_paths.values()}
-
-                    zip_bytes = export_article_bundle(
-                        sess, cur_res, dpi=int(exp_dpi), style=exp_style,
-                        two_theta_range=crop, show_background=exp_show_bkg, show_metrics_box=exp_show_metrics,
                         issues=cur_issues,
                     )
-
-                    st.session_state["rp_export_cache"] = {
-                        "dpi": int(exp_dpi),
-                        "png": png_bytes,
-                        "svg": svg_bytes,
-                        "csv": csv_bytes,
-                        "tex": tex_text.encode("utf-8"),
-                        "atoms_csv": atoms_csv_bytes,
-                        "atoms_tex": atoms_tex_bytes,
-                        "fit_curves_csv": fit_curves_bytes,
-                        "report_md": report_md_bytes,
-                        "report_html": report_html_bytes,
-                        "gpx": gpx_bytes,
-                        "cifs": cif_bytes_map,
-                        "zip": zip_bytes,
-                    }
 
                 cache = st.session_state.get("rp_export_cache")
                 if cache:
@@ -1038,7 +1025,7 @@ def render_sidebar(sess: RietveldSession) -> None:
                     st.download_button("💾 Проект GSAS-II (.gpx)", cache["gpx"], file_name="project.gpx", mime="application/octet-stream", width="stretch")
                     for cif_name, cif_data in cache["cifs"].items():
                         st.download_button(f"💎 {cif_name}", cif_data, file_name=cif_name, mime="chemical/x-cif", width="stretch")
-                    st.download_button("🗜 Скачать всё (ZIP)", cache["zip"], file_name="rietveld_article_bundle.zip", mime="application/zip", type="primary", width="stretch")
+                    st.download_button("🗜 Скачать всё (ZIP)", cache["zip"], file_name="diffracta_bundle.zip", mime="application/zip", type="primary", width="stretch")
 
         # ------------------------------------------------------------------
         # Нижняя панель запуска и отката (всегда видна в сайдбаре)
@@ -1078,6 +1065,7 @@ def render_sidebar(sess: RietveldSession) -> None:
 
         if sess.gpx is not None and abs(damping_val - cur_damp) > 1e-4:
             sess.set_damping(damping_val)
+            sess.save_state()
 
         if st.button(
             "▶ Запустить уточнение",

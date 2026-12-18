@@ -445,9 +445,30 @@ def _check_ui_apptest_dat_and_reports() -> None:
     sel_rad.set_value("auto").run()
     assert not at.exception
 
-    # Загружаем демо и запускаем 1 шаг уточнения
-    btn_demo = next(b for b in at.sidebar.button if b.key == "btn_load_demo")
-    btn_demo.click().run()
+    # Программно загружаем тестовую фикстуру ZIF-8 3.1 и запускаем 1 шаг уточнения
+    assert not any(b.key == "btn_load_demo" for b in at.sidebar.button)
+    demo_sess = RietveldSession(
+        session_name=at.session_state["rp_session_name"],
+        workspace_root=DEFAULT_WORKSPACE_DIR,
+    )
+    demo_sess.load_data(
+        data_path=DEFAULT_SAMPLES_DIR / "ZIF-8 3.1.txt",
+        irf_path=DEFAULT_INSTRUMENTS_DIR / "Al2O3_250mkm.irf",
+        max_cycles=5,
+    )
+    demo_sess.add_phase(DEFAULT_SAMPLES_DIR / "zif-8.cif", name="ZIF-8")
+    demo_sess.set_background(n_coeffs=8, refine=True)
+    demo_sess.save_state()
+    at.session_state["rp_session"] = demo_sess
+    at.session_state["rp_result"] = None
+    at.session_state["rp_prev_result"] = None
+    at.session_state["rp_issues"] = []
+    at.session_state["rp_last_error"] = None
+    at.session_state["rp_export_cache"] = None
+    at.session_state["rp_quick_report_cache"] = None
+    at.session_state["rp_peaks_cache"] = None
+    at.session_state["rp_state_version"] = int(at.session_state["rp_state_version"]) + 1
+    at.run()
     assert not at.exception
     btn_run = next(b for b in at.sidebar.button if b.key == "btn_run_refinement")
     btn_run.click().run()
