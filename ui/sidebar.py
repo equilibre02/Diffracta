@@ -24,6 +24,7 @@ from core.gsas_engine import (
     RietveldSession,
     list_saved_sessions,
 )
+from core.updater import get_cached_update_result, start_background_update_check
 from core.version import APP_NAME, APP_VERSION
 from ui.components import render_label_with_help, render_param_help
 from ui.styles import brand_logo_svg
@@ -89,6 +90,12 @@ def init_state() -> None:
         st.session_state["pk_match_tol"] = 0.25
     if "rp_atom_equiv_notice" not in st.session_state:
         st.session_state["rp_atom_equiv_notice"] = None
+    if "rp_update_info" not in st.session_state:
+        st.session_state["rp_update_info"] = start_background_update_check()
+    elif st.session_state["rp_update_info"] is None:
+        cached_upd = get_cached_update_result()
+        if cached_upd is not None:
+            st.session_state["rp_update_info"] = cached_upd
 
 
 def bump_state_version() -> None:

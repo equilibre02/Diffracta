@@ -33,6 +33,7 @@ st.set_page_config(
 
 from core.gsas_engine import RefinementResult, RietveldSession
 from core.phase_analysis import ExperimentalPeak, detect_experimental_peaks
+from core.updater import UpdateCheckResult, check_for_updates, resolve_github_repo
 from ui.components import (
     render_atoms_editor,
     render_diagnostics_panel,
@@ -79,7 +80,19 @@ def main() -> None:
         else '<span class="rp-pill-neutral">Инициализация</span>'
     )
 
-    col_hdr, col_theme = st.columns([0.93, 0.07], vertical_alignment="center")
+    update_info: Optional[UpdateCheckResult] = st.session_state.get("rp_update_info")
+    has_update = (
+        isinstance(update_info, UpdateCheckResult)
+        and update_info.status == "update_available"
+        and bool(update_info.latest_version)
+    )
+
+    if has_update:
+        col_hdr, col_upd, col_theme = st.columns([0.79, 0.14, 0.07], vertical_alignment="center")
+    else:
+        col_hdr, col_theme = st.columns([0.93, 0.07], vertical_alignment="center")
+        col_upd = None
+
     with col_hdr:
         st.markdown(
             f"""
@@ -96,6 +109,46 @@ def main() -> None:
             """,
             unsafe_allow_html=True,
         )
+
+    if col_upd is not None and update_info is not None and update_info.latest_version:
+        with col_upd:
+            with st.container(key="rp_update_popover"):
+                with st.popover(
+                    f"● v{update_info.latest_version}",
+                    help=f"Доступна новая версия {APP_NAME} v{update_info.latest_version}",
+                    width="stretch",
+                ):
+                    pub_date = (
+                        f" · {html.escape(update_info.published_at[:10])}"
+                        if update_info.published_at
+                        else ""
+                    )
+                    st.markdown(
+                        f"**Доступна {html.escape(APP_NAME)} v{html.escape(update_info.latest_version)}**  \n"
+                        f'<span style="font-size:0.82rem;color:var(--rp-muted);">'
+                        f"Текущая: v{html.escape(update_info.current_version)}{pub_date}</span>",
+                        unsafe_allow_html=True,
+                    )
+                    if update_info.release_notes:
+                        notes_raw = update_info.release_notes.strip()
+                        if len(notes_raw) > 900:
+                            notes_raw = notes_raw[:900].rstrip() + "\n..."
+                        notes_html = html.escape(notes_raw).replace("\n", "<br>")
+                        st.markdown(
+                            f'<div class="rp-release-notes">{notes_html}</div>',
+                            unsafe_allow_html=True,
+                        )
+                    if update_info.release_url:
+                        st.link_button(
+                            "Открыть релиз на GitHub",
+                            url=update_info.release_url,
+                            width="stretch",
+                        )
+                    st.caption(
+                        "Для быстрого обновления кода (без перекачивания `env/` и без потери `workspace/`): "
+                        "закройте окно приложения и запустите `update.bat` в папке Diffracta."
+                    )
+
     with col_theme:
         with st.container(key="rp_theme_popover"):
             with st.popover("◐", help="Переключить тему (Тёмная / Светлая)", width="stretch"):
@@ -105,6 +158,16 @@ def main() -> None:
                     format_func=lambda k: THEME_LABELS[k],
                     key="rp_theme",
                 )
+                st.divider()
+                st.caption(f"{APP_NAME} v{APP_VERSION}")
+                if resolve_github_repo():
+                    if st.button(
+                        "Проверить обновления",
+                        key="btn_check_updates_manual",
+                        width="stretch",
+                    ):
+                        st.session_state["rp_update_info"] = check_for_updates()
+                        st.rerun()
 
     # Отображение реальных ошибок GSAS-II без заглушек
     last_err = st.session_state.get("rp_last_error")

@@ -1413,6 +1413,60 @@ button[data-testid="stPopoverButton"]:hover svg {{
     border-color: var(--rp-border-hover) !important;
 }}
 
+/* Индикатор доступного обновления в шапке и блок release notes */
+.st-key-rp_update_popover [data-testid="stPopover"] button,
+.st-key-rp_update_popover button[data-testid="stPopoverButton"] {{
+    border-radius: 8px !important;
+    padding: 0.28rem 0.65rem !important;
+    min-height: 2.2rem !important;
+    font-size: 0.8rem !important;
+    font-weight: 600 !important;
+    border: 1px solid var(--rp-tag-border) !important;
+    background-color: var(--rp-tag-bg) !important;
+    color: var(--rp-tag-text) !important;
+    font-family: var(--rp-font-mono) !important;
+    white-space: nowrap !important;
+}}
+
+.st-key-rp_update_popover [data-testid="stPopover"] button p,
+.st-key-rp_update_popover [data-testid="stPopover"] button span,
+.st-key-rp_update_popover button[data-testid="stPopoverButton"] p,
+.st-key-rp_update_popover button[data-testid="stPopoverButton"] span {{
+    color: var(--rp-tag-text) !important;
+}}
+
+.st-key-rp_update_popover [data-testid="stPopover"] button:hover,
+.st-key-rp_update_popover button[data-testid="stPopoverButton"]:hover {{
+    border-color: var(--rp-accent) !important;
+    background-color: var(--rp-surface-hover) !important;
+}}
+
+.rp-release-notes {{
+    background: var(--rp-code-bg);
+    border: 1px solid var(--rp-border-subtle);
+    border-radius: 8px;
+    padding: 0.55rem 0.72rem;
+    margin: 0.55rem 0;
+    max-height: 180px;
+    overflow-y: auto;
+    font-size: 12.2px;
+    line-height: 1.48;
+    color: var(--rp-body-text);
+}}
+
+a[data-testid="stLinkButton"] {{
+    background-color: var(--rp-surface) !important;
+    border: 1px solid var(--rp-control-border) !important;
+    color: var(--rp-text) !important;
+    border-radius: 8px !important;
+    font-weight: 500 !important;
+}}
+
+a[data-testid="stLinkButton"]:hover {{
+    background-color: var(--rp-surface-hover) !important;
+    border-color: var(--rp-accent) !important;
+}}
+
 /* Вкладки в стиле Pill Tabs */
 div[data-baseweb="tab-list"] {{
     background: var(--rp-pill-bg);
