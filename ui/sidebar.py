@@ -252,7 +252,7 @@ def render_sidebar(sess: RietveldSession) -> None:
                     key=f"sel_existing_session_v{v}",
                 )
                 if st.button(
-                    "📂 Открыть сохранённую сессию",
+                    "Открыть сохранённую сессию",
                     key="btn_open_existing_session",
                     width="stretch",
                 ):
@@ -265,7 +265,7 @@ def render_sidebar(sess: RietveldSession) -> None:
                 key=f"up_ext_gpx_v{v}",
             )
             if up_gpx is not None and st.button(
-                "📥 Импортировать .gpx",
+                "Импортировать .gpx",
                 key="btn_import_gpx",
                 width="stretch",
             ):
@@ -377,7 +377,7 @@ def render_sidebar(sess: RietveldSession) -> None:
             )
 
             if up_data is not None and st.button(
-                "📥 Загрузить выбранные файлы в проект",
+                "Загрузить выбранные файлы в проект",
                 key="btn_load_uploaded",
                 width="stretch",
             ):
@@ -495,7 +495,7 @@ def render_sidebar(sess: RietveldSession) -> None:
                             step=500.0,
                             key=f"bp_sig_v{v}",
                         )
-                    if st.button("➕ Добавить фоновый пик", key="btn_add_bp", width="stretch"):
+                    if st.button("+ Добавить фоновый пик", key="btn_add_bp", width="stretch"):
                         sess.add_background_peak(pos=bp_pos, intensity=bp_int, sigma=bp_sig, refine_int=True)
                         bump_state_version()
                         st.rerun()
@@ -509,7 +509,7 @@ def render_sidebar(sess: RietveldSession) -> None:
                         if (r_p, r_i, r_s) != (bpk.refine_pos, bpk.refine_int, bpk.refine_sig):
                             sess.set_background_peak_flags(bpk.index, refine_pos=r_p, refine_int=r_i, refine_sig=r_s)
                             sess.save_state()
-                        if c4.button("🗑", key=f"bp_del_{bpk.index}_v{v}"):
+                        if c4.button("×", key=f"bp_del_{bpk.index}_v{v}", help="Удалить фоновый пик"):
                             sess.remove_background_peak(bpk.index)
                             bump_state_version()
                             st.rerun()
@@ -538,7 +538,7 @@ def render_sidebar(sess: RietveldSession) -> None:
                             step=0.5,
                             key=f"excl_hi_v{v}",
                         )
-                    if st.button("➕ Исключить интервал 2θ", key="btn_add_excl", width="stretch"):
+                    if st.button("+ Исключить интервал 2θ", key="btn_add_excl", width="stretch"):
                         if ex_hi <= ex_lo:
                             st.warning("Правая граница интервала должна быть больше левой.")
                         else:
@@ -551,7 +551,7 @@ def render_sidebar(sess: RietveldSession) -> None:
                         for idx, (r_lo, r_hi) in enumerate(excl_list):
                             c_txt, c_del = st.columns([0.78, 0.22], vertical_alignment="center")
                             c_txt.caption(f"#{idx + 1}: `{r_lo:.2f}° – {r_hi:.2f}°`")
-                            if c_del.button("🗑", key=f"excl_del_{idx}_v{v}", help="Удалить область"):
+                            if c_del.button("×", key=f"excl_del_{idx}_v{v}", help="Удалить область"):
                                 sess.remove_excluded_region(idx)
                                 bump_state_version()
                                 st.rerun()
@@ -571,7 +571,7 @@ def render_sidebar(sess: RietveldSession) -> None:
                     accept_multiple_files=True,
                     key=f"up_cifs_v{v}",
                 )
-                if up_cifs and st.button("➕ Добавить загруженные .cif", key="btn_add_cifs", width="stretch"):
+                if up_cifs and st.button("+ Добавить загруженные .cif", key="btn_add_cifs", width="stretch"):
                     uploads_dir = sess.session_dir / "_uploads"
                     for cif_f in up_cifs:
                         saved_cif = _save_uploaded_file(cif_f, uploads_dir)
@@ -595,7 +595,7 @@ def render_sidebar(sess: RietveldSession) -> None:
                             sess.set_phase_active(pname, new_act)
                             bump_state_version()
                             st.rerun()
-                        if c_del.button("🗑", key=f"ph_del_{pname}_v{v}", help=f"Удалить фазу {pname}"):
+                        if c_del.button("×", key=f"ph_del_{pname}_v{v}", help=f"Удалить фазу {pname}"):
                             sess.remove_phase(pname)
                             bump_state_version()
                             st.rerun()
@@ -968,7 +968,7 @@ def render_sidebar(sess: RietveldSession) -> None:
                 exp_show_bkg = st.checkbox("Показывать кривую фона", value=True, key="exp_show_bkg")
                 exp_show_metrics = st.checkbox("Показывать блок метрик", value=True, key="exp_show_metrics")
 
-                if st.button("📦 Подготовить файлы экспорта", key="btn_prepare_export", type="secondary", width="stretch"):
+                if st.button("Подготовить файлы экспорта", key="btn_prepare_export", type="secondary", width="stretch"):
                     crop = exp_range if (abs(exp_range[0] - lo_lim) > 1e-3 or abs(exp_range[1] - hi_lim) > 1e-3) else None
                     cur_issues = st.session_state.get("rp_issues") or analyze_refinement(cur_res)
                     st.session_state["rp_export_cache"] = build_export_bundle_artifacts(
@@ -985,47 +985,112 @@ def render_sidebar(sess: RietveldSession) -> None:
                 cache = st.session_state.get("rp_export_cache")
                 if cache:
                     st.image(cache["png"], caption=f"Публикационный график ({cache['dpi']} DPI)", width="stretch")
-                    d1, d2 = st.columns(2)
-                    d1.download_button("🖼 PNG", cache["png"], file_name=f"rietveld_fit_{cache['dpi']}dpi.png", mime="image/png", width="stretch")
-                    d2.download_button("📐 SVG", cache["svg"], file_name="rietveld_fit.svg", mime="image/svg+xml", width="stretch")
-                    d3, d4 = st.columns(2)
-                    d3.download_button("📊 CSV", cache["csv"], file_name="summary.csv", mime="text/csv", width="stretch")
-                    d4.download_button("📄 LaTeX", cache["tex"], file_name="summary.tex", mime="application/x-tex", width="stretch")
-                    if cache.get("atoms_csv"):
-                        a1, a2 = st.columns(2)
-                        a1.download_button("🧬 Атомы CSV", cache["atoms_csv"], file_name="atoms.csv", mime="text/csv", width="stretch")
-                        a2.download_button("🧬 Атомы TeX", cache["atoms_tex"], file_name="atoms.tex", mime="application/x-tex", width="stretch")
-                    if cache.get("report_html") and cache.get("report_md"):
-                        r1, r2 = st.columns(2)
-                        r1.download_button(
-                            "📑 Отчёт HTML",
+
+                    st.markdown('<div class="rp-export-group-label">Основные пакеты</div>', unsafe_allow_html=True)
+                    st.download_button(
+                        "Скачать полный пакет (ZIP)",
+                        cache["zip"],
+                        file_name="diffracta_bundle.zip",
+                        mime="application/zip",
+                        type="primary",
+                        width="stretch",
+                    )
+                    if cache.get("report_html"):
+                        st.download_button(
+                            "Сводный отчёт (HTML)",
                             cache["report_html"],
                             file_name="report.html",
                             mime="text/html",
                             key="dl_sb_report_html",
                             width="stretch",
                         )
-                        r2.download_button(
-                            "📝 Отчёт MD",
-                            cache["report_md"],
-                            file_name="report.md",
-                            mime="text/markdown",
-                            key="dl_sb_report_md",
-                            width="stretch",
-                        )
-                    if cache.get("fit_curves_csv"):
-                        st.download_button(
-                            "📈 Кривые CSV",
-                            cache["fit_curves_csv"],
-                            file_name="fit_curves.csv",
+
+                    st.markdown('<div class="rp-export-group-label">Графики</div>', unsafe_allow_html=True)
+                    d1, d2 = st.columns(2, gap="small")
+                    d1.download_button(
+                        f"PNG ({cache['dpi']} DPI)",
+                        cache["png"],
+                        file_name=f"rietveld_fit_{cache['dpi']}dpi.png",
+                        mime="image/png",
+                        width="stretch",
+                    )
+                    d2.download_button(
+                        "SVG (вектор)",
+                        cache["svg"],
+                        file_name="rietveld_fit.svg",
+                        mime="image/svg+xml",
+                        width="stretch",
+                    )
+
+                    st.markdown('<div class="rp-export-group-label">Таблицы и данные</div>', unsafe_allow_html=True)
+                    d3, d4 = st.columns(2, gap="small")
+                    d3.download_button(
+                        "Сводка CSV",
+                        cache["csv"],
+                        file_name="summary.csv",
+                        mime="text/csv",
+                        width="stretch",
+                    )
+                    d4.download_button(
+                        "LaTeX (.tex)",
+                        cache["tex"],
+                        file_name="summary.tex",
+                        mime="application/x-tex",
+                        width="stretch",
+                    )
+                    if cache.get("fit_curves_csv") or cache.get("report_md"):
+                        r1, r2 = st.columns(2, gap="small")
+                        if cache.get("fit_curves_csv"):
+                            r1.download_button(
+                                "Кривые CSV",
+                                cache["fit_curves_csv"],
+                                file_name="fit_curves.csv",
+                                mime="text/csv",
+                                key="dl_sb_fit_curves_csv",
+                                width="stretch",
+                            )
+                        if cache.get("report_md"):
+                            r2.download_button(
+                                "Отчёт MD",
+                                cache["report_md"],
+                                file_name="report.md",
+                                mime="text/markdown",
+                                key="dl_sb_report_md",
+                                width="stretch",
+                            )
+                    if cache.get("atoms_csv"):
+                        a1, a2 = st.columns(2, gap="small")
+                        a1.download_button(
+                            "Атомы CSV",
+                            cache["atoms_csv"],
+                            file_name="atoms.csv",
                             mime="text/csv",
-                            key="dl_sb_fit_curves_csv",
                             width="stretch",
                         )
-                    st.download_button("💾 Проект GSAS-II (.gpx)", cache["gpx"], file_name="project.gpx", mime="application/octet-stream", width="stretch")
+                        a2.download_button(
+                            "Атомы TeX",
+                            cache["atoms_tex"],
+                            file_name="atoms.tex",
+                            mime="application/x-tex",
+                            width="stretch",
+                        )
+
+                    st.markdown('<div class="rp-export-group-label">Проекты и структуры</div>', unsafe_allow_html=True)
+                    st.download_button(
+                        "Проект GSAS-II (.gpx)",
+                        cache["gpx"],
+                        file_name="project.gpx",
+                        mime="application/octet-stream",
+                        width="stretch",
+                    )
                     for cif_name, cif_data in cache["cifs"].items():
-                        st.download_button(f"💎 {cif_name}", cif_data, file_name=cif_name, mime="chemical/x-cif", width="stretch")
-                    st.download_button("🗜 Скачать всё (ZIP)", cache["zip"], file_name="diffracta_bundle.zip", mime="application/zip", type="primary", width="stretch")
+                        st.download_button(
+                            f"CIF: {cif_name}",
+                            cif_data,
+                            file_name=cif_name,
+                            mime="chemical/x-cif",
+                            width="stretch",
+                        )
 
         # ------------------------------------------------------------------
         # Нижняя панель запуска и отката (всегда видна в сайдбаре)
@@ -1068,7 +1133,7 @@ def render_sidebar(sess: RietveldSession) -> None:
             sess.save_state()
 
         if st.button(
-            "▶ Запустить уточнение",
+            "▸ Запустить уточнение",
             key="btn_run_refinement",
             type="primary",
             width="stretch",

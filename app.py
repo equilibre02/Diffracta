@@ -26,7 +26,7 @@ from core.version import APP_NAME, APP_TAGLINE, APP_VERSION
 
 st.set_page_config(
     page_title=f"{APP_NAME} — {APP_TAGLINE}",
-    page_icon="🔬",
+    page_icon="◈",
     layout="wide",
     initial_sidebar_state="expanded",
 )
@@ -43,7 +43,7 @@ from ui.components import (
 )
 from ui.plots import SCALE_LABELS, build_diffraction_figure, build_raw_diffraction_figure
 from ui.sidebar import apply_rollback, bump_state_version, init_state, render_sidebar
-from ui.styles import THEME_LABELS, inject_custom_css, severity_badge_html
+from ui.styles import THEME_LABELS, brand_logo_svg, inject_custom_css, severity_badge_html
 
 
 def main() -> None:
@@ -132,14 +132,47 @@ def main() -> None:
     with st.container(key="rp_plot_card"):
         if sess.diffraction_data is None:
             st.markdown(
-                """
-                <div style="text-align:center;padding:2.6rem 1.5rem;">
-                    <div style="font-size:1.02rem;font-weight:600;color:var(--rp-text);margin-bottom:0.4rem;">
-                        Загрузите экспериментальную дифрактограмму или откройте сохранённую сессию слева
+                f"""
+                <div class="rp-onboard">
+                    <div class="rp-onboard-hero">
+                        <div class="rp-onboard-icon">{brand_logo_svg(30)}</div>
+                        <div>
+                            <div class="rp-onboard-title">Рабочее пространство {html.escape(APP_NAME)}</div>
+                            <div class="rp-onboard-sub">{html.escape(APP_TAGLINE)} · v{html.escape(APP_VERSION)}</div>
+                        </div>
                     </div>
-                    <div style="font-size:0.86rem;color:var(--rp-muted);">
-                        Поддерживаются экспериментальные файлы <b>.txt</b>, <b>.dat</b> (FullProf, GSAS, табличные), <b>.xy / .xye</b>, приборные <b>.irf / .instprm</b> и кристаллические модели <b>.cif</b>.<br>
-                        Начните с <b>Шага 1</b> в боковой панели: загрузите дифрактограмму, выберите излучение и приборный профиль.
+                    <div class="rp-onboard-grid">
+                        <div class="rp-onboard-step">
+                            <div class="rp-onboard-num">01</div>
+                            <div class="rp-onboard-step-title">Данные и излучение</div>
+                            <div class="rp-onboard-step-desc">Загрузите дифрактограмму, выберите длину волны и приборный профиль .irf.</div>
+                        </div>
+                        <div class="rp-onboard-step">
+                            <div class="rp-onboard-num">02</div>
+                            <div class="rp-onboard-step-title">Фазы .cif и геометрия</div>
+                            <div class="rp-onboard-step-desc">Подключите кристаллические модели, проверьте штрихи Брэгга и геометрию съёмки.</div>
+                        </div>
+                        <div class="rp-onboard-step">
+                            <div class="rp-onboard-num">03</div>
+                            <div class="rp-onboard-step-title">Профиль и структура</div>
+                            <div class="rp-onboard-step-desc">Пошагово уточняйте фон, ячейку, ОКР, текстуру и атомные параметры с контролем Критика.</div>
+                        </div>
+                        <div class="rp-onboard-step">
+                            <div class="rp-onboard-num">04</div>
+                            <div class="rp-onboard-step-title">Отчёт и публикация</div>
+                            <div class="rp-onboard-step-desc">Выгрузите графики 300/600 DPI, таблицы IUCr val(esd), отчёт HTML, CIF и ZIP-пакет.</div>
+                        </div>
+                    </div>
+                    <div class="rp-onboard-formats">
+                        <div class="rp-onboard-chips">
+                            <span class="rp-format-chip">.txt</span>
+                            <span class="rp-format-chip">.dat</span>
+                            <span class="rp-format-chip">.xy / .xye</span>
+                            <span class="rp-format-chip">.irf / .instprm</span>
+                            <span class="rp-format-chip">.cif</span>
+                            <span class="rp-format-chip">.gpx</span>
+                        </div>
+                        <div>Начните с <b>Шага 1</b> или откройте сохранённую сессию в боковой панели слева.</div>
                     </div>
                 </div>
                 """,

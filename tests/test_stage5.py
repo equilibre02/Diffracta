@@ -51,28 +51,28 @@ from ui.styles import (
 
 
 def _check_theme_and_modules() -> None:
-    print("\n[1] Проверка .streamlit/config.toml и стилей shadcn/ui Neutral Dark:")
+    print("\n[1] Проверка .streamlit/config.toml и дизайн-системы Diffracta Dark / Light:")
     cfg_path = PROJECT_ROOT / ".streamlit" / "config.toml"
     assert cfg_path.exists(), f"Не найден {cfg_path}"
     cfg = tomllib.loads(cfg_path.read_text(encoding="utf-8"))
     assert cfg["theme"]["base"] == "dark"
-    assert cfg["theme"]["backgroundColor"] == "#09090B"
-    assert cfg["theme"]["secondaryBackgroundColor"] == "#111114"
-    assert cfg["theme"]["textColor"] == "#FAFAFA"
+    assert cfg["theme"]["primaryColor"] == "#3898EC"
+    assert cfg["theme"]["backgroundColor"] == "#0D1117"
+    assert cfg["theme"]["secondaryBackgroundColor"] == "#121721"
+    assert cfg["theme"]["textColor"] == "#F1F5F9"
     assert cfg["browser"]["gatherUsageStats"] is False
 
     assert "http://" not in SHADCN_CSS and "https://" not in SHADCN_CSS, (
         "В CSS запрещены внешние сетевые ресурсы (CDN/Google Fonts)!"
     )
-    assert "#3B82F6" not in SHADCN_CSS, "В CSS не должно быть ярких синих акцентов/обводок (#3B82F6)!"
     assert "padding-top: 3.4rem" in SHADCN_CSS
-    for token in ("#09090B", "#0C0C0F", "#FAFAFA", "#16161A", "#27272A"):
-        assert token in SHADCN_CSS, f"Отсутствует токен Neutral Dark {token} в SHADCN_CSS"
+    for token in ("#0D1117", "#121721", "#F1F5F9", "#161C27", "#293448", "#3898EC"):
+        assert token in SHADCN_CSS, f"Отсутствует токен Diffracta Dark {token} в SHADCN_CSS"
 
     for theme_key in THEME_LABELS:
         css = build_theme_css(theme=theme_key)
         assert "http://" not in css and "https://" not in css
-        assert "#3B82F6" not in css
+        assert f"color-scheme: {theme_key}" in css
 
     svg = brand_logo_svg()
     assert "<svg" in svg and "currentColor" in svg
@@ -86,7 +86,7 @@ def _check_theme_and_modules() -> None:
     badge_ok = severity_badge_html("OK", "Чисто", theme="light")
     assert "rp-dot" in badge_dark and "#F43F5E" in badge_dark and "Ошибка" in badge_dark
     assert "rp-dot" in badge_ok and "#10B981" in badge_ok and "Чисто" in badge_ok
-    print("  OK | Стили Neutral Dark / Light, белая кнопка shadcn, SVG-логотип и статус-точки проверены.")
+    print("  OK | Стили Diffracta Dark / Light, SVG-логотип и статус-точки проверены.")
 
 
 def _check_plotly_builders() -> None:
@@ -107,7 +107,7 @@ def _check_plotly_builders() -> None:
     assert raw_dark.layout.plot_bgcolor == "rgba(0,0,0,0)"
     assert raw_dark.layout.xaxis.showgrid is False
     assert raw_dark.layout.yaxis.showgrid is True
-    assert raw_dark.layout.yaxis.gridcolor == "#1F1F23"
+    assert raw_dark.layout.yaxis.gridcolor == "#1E2635"
     assert len(raw_dark.layout.shapes) >= 1
 
     raw_light = build_raw_diffraction_figure(
@@ -120,7 +120,7 @@ def _check_plotly_builders() -> None:
     sess.set_scale_refinement(True)
     res = sess.run_refinement("Plotly check: Фон + Scale")
 
-    for theme_key, expected_grid in (("dark", "#1F1F23"), ("light", "#F4F4F5")):
+    for theme_key, expected_grid in (("dark", "#1E2635"), ("light", "#E2E8F0")):
         for scale in ("linear", "sqrt", "log"):
             fig = build_diffraction_figure(
                 res,

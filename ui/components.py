@@ -1,9 +1,9 @@
-"""Переиспользуемые научные UI-компоненты для Diffracta (Streamlit + shadcn/ui)."""
+"""Переиспользуемые научные UI-компоненты для Diffracta (Streamlit + Diffracta Design System)."""
 
 from __future__ import annotations
 
 import html
-from typing import Optional
+from typing import Any, Optional, Sequence
 
 import pandas as pd
 import streamlit as st
@@ -55,19 +55,84 @@ def render_label_with_help(text: str, glossary_key: str) -> None:
         render_param_help(glossary_key)
 
 
+def build_styled_table_html(
+    headers: Sequence[str],
+    rows: Sequence[Sequence[Any]],
+    numeric_cols: Optional[set[int]] = None,
+    mono_cols: Optional[set[int]] = None,
+    max_height: Optional[int] = None,
+) -> str:
+    """Формирует чистую HTML-таблицу с липкой шапкой, tabular-nums и экранированием данных.
+
+    В `headers` допускаются безопасные научные теги (`<sub>`, `<sup>`, `<i>`),
+    а все значения ячеек `rows` строго экранируются через `html.escape`.
+    """
+    num_set = numeric_cols or set()
+    mono_set = mono_cols or set()
+
+    th_cells: list[str] = []
+    for idx, hdr in enumerate(headers):
+        cls = ' class="rp-num"' if idx in num_set else ""
+        th_cells.append(f"<th{cls}>{hdr}</th>")
+
+    body_rows: list[str] = []
+    for row in rows:
+        td_cells: list[str] = []
+        for idx, val in enumerate(row):
+            if idx in num_set:
+                cls = ' class="rp-num"'
+            elif idx in mono_set:
+                cls = ' class="rp-mono-col"'
+            else:
+                cls = ""
+            td_cells.append(f"<td{cls}>{html.escape(str(val))}</td>")
+        body_rows.append(f"<tr>{''.join(td_cells)}</tr>")
+
+    style_attr = f' style="max-height:{int(max_height)}px;"' if max_height else ""
+    return (
+        f'<div class="rp-table-wrap"{style_attr}>'
+        f'<table class="rp-table">'
+        f"<thead><tr>{''.join(th_cells)}</tr></thead>"
+        f"<tbody>{''.join(body_rows)}</tbody>"
+        f"</table>"
+        f"</div>"
+    )
+
+
+def render_styled_table(
+    headers: Sequence[str],
+    rows: Sequence[Sequence[Any]],
+    numeric_cols: Optional[set[int]] = None,
+    mono_cols: Optional[set[int]] = None,
+    max_height: Optional[int] = None,
+) -> str:
+    """Рендерит нативную стилизованную таблицу Diffracta (адаптивную под тёмную и светлую темы)."""
+    table_html = build_styled_table_html(
+        headers=headers,
+        rows=rows,
+        numeric_cols=numeric_cols,
+        mono_cols=mono_cols,
+        max_height=max_height,
+    )
+    st.markdown(table_html, unsafe_allow_html=True)
+    return table_html
+
+
 def _render_kpi_card(
     label: str,
     badge_html: str,
     value_html: str,
     sub_main: str,
     sub_muted: str = "",
+    label_html: Optional[str] = None,
 ) -> None:
+    rendered_label = label_html if label_html is not None else html.escape(label)
     muted_block = f'<div class="rp-kpi-sub-muted">{sub_muted}</div>' if sub_muted else ""
     st.markdown(
         f"""
         <div class="rp-kpi-card">
             <div class="rp-kpi-top">
-                <div class="rp-kpi-label">{html.escape(label)}</div>
+                <div class="rp-kpi-label">{rendered_label}</div>
                 <div>{badge_html}</div>
             </div>
             <div class="rp-kpi-value">{value_html}</div>
@@ -108,6 +173,7 @@ def render_kpi_row(
                 "—",
                 "Запустите шаг уточнения",
                 "Профильный фактор невязки",
+                label_html="R<sub>wp</sub> (профильный)",
             )
         with c2:
             _render_kpi_card(
@@ -153,20 +219,21 @@ def render_kpi_row(
                 rwp_badge = severity_badge_html("NEUTRAL", "±0.00%", theme=theme)
         else:
             rwp_badge = severity_badge_html("NEUTRAL", "Базовый шаг", theme=theme)
-        rp_str = f"R_p = {m.rp:.2f}%" if m.rp is not None else "R_p = —"
+        rp_str = f"R<sub>p</sub> = {m.rp:.2f}%" if m.rp is not None else "R<sub>p</sub> = —"
         _render_kpi_card(
             "R_wp (профильный)",
             rwp_badge,
             rwp_str,
             rp_str,
-            f"Шаг #{current.step_id} · {current.mode.upper()}",
+            f"Шаг #{current.step_id} · {html.escape(current.mode.upper())}",
+            label_html="R<sub>wp</sub> (профильный)",
         )
 
     # 2. Карточка GOF / chi2 + сходимость Max shift/ESD
     with c2:
         gof_str = f"{m.gof:.2f}" if m.gof is not None else "—"
         chi2_str = f"χ² = {m.chi2:.2f}" if m.chi2 is not None else "χ² = —"
-        rexp_str = f"R_exp = {m.rexp:.2f}%" if m.rexp is not None else "R_exp = —"
+        rexp_str = f"R<sub>exp</sub> = {m.rexp:.2f}%" if m.rexp is not None else "R<sub>exp</sub> = —"
         if m.max_shift_esd is not None:
             is_conv = bool(m.converged and abs(m.max_shift_esd) <= 0.1)
             c2_badge = severity_badge_html(
@@ -175,11 +242,11 @@ def render_kpi_row(
                 theme=theme,
             )
             c2_sub_main = f"{chi2_str} · {rexp_str}"
-            c2_sub_muted = f"Max Δ/σ = {abs(m.max_shift_esd):.3f} · N_vars = {m.n_vars}"
+            c2_sub_muted = f"Max Δ/σ = {abs(m.max_shift_esd):.3f} · N<sub>vars</sub> = {m.n_vars}"
         else:
             c2_badge = severity_badge_html("NEUTRAL", chi2_str, theme=theme)
             c2_sub_main = rexp_str
-            c2_sub_muted = f"Параметров (N_vars): {m.n_vars}"
+            c2_sub_muted = f"Параметров (N<sub>vars</sub>): {m.n_vars}"
         _render_kpi_card(
             "GOF / χ²",
             c2_badge,
@@ -221,6 +288,7 @@ def render_kpi_row(
                     f"{html.escape(a_fmt)} Å",
                     f"ОКР = {html.escape(size_fmt)} нм",
                     f"Zero = {current.zero.value:+.3f}°",
+                    label_html=f"Ячейка <i>a</i> ({html.escape(ph.name)})",
                 )
             else:
                 v_esd = c.volume.esd if (c.volume.refined and c.volume.esd) else None
@@ -231,8 +299,9 @@ def render_kpi_row(
                     f"Объём V ({ph.name})",
                     severity_badge_html("NEUTRAL", ph.space_group, theme=theme),
                     f"{html.escape(v_fmt)} Å³",
-                    f"a={c.a.value:.3f} · b={c.b.value:.3f} · c={c.c.value:.3f} Å",
+                    f"<i>a</i>={c.a.value:.3f} · <i>b</i>={c.b.value:.3f} · <i>c</i>={c.c.value:.3f} Å",
                     f"ОКР = {html.escape(size_fmt)} нм · Zero = {current.zero.value:+.3f}°",
+                    label_html=f"Объём <i>V</i> ({html.escape(ph.name)})",
                 )
         else:
             qpa_parts = []
@@ -503,7 +572,7 @@ def render_atoms_editor(
                 "разорвало связанное ограничение Equiv (общий U_iso), чтобы избежать конфликта "
                 "ограничений GSAS-II. При необходимости включите «Общий U_iso (Equiv)» заново."
             )
-        st.success("Флаги уточнения атомов обновлены. Нажмите «▶ Запустить уточнение» в сайдбаре.")
+        st.success("Флаги уточнения атомов обновлены. Нажмите «▸ Запустить уточнение» в сайдбаре.")
         return True
     return False
 
@@ -529,27 +598,22 @@ def render_results_and_phases_tab(
         else None
     )
     rows = build_summary_rows(result, sample_name=sample_name, radiation=radiation)
-    df_summary = pd.DataFrame(
-        [
-            {
-                "Раздел": r.section,
-                "Параметр": r.parameter,
-                "Значение (ESD)": r.value_str,
-                "Единицы": r.unit,
-            }
-            for r in rows
-        ]
-    )
+    summary_table_rows = [[r.section, r.parameter, r.value_str, r.unit] for r in rows]
 
     col_left, col_right = st.columns([0.58, 0.42], gap="medium")
     with col_left:
         st.markdown("**Сводка параметров (стандарт IUCr `val(esd)`)**")
-        st.dataframe(df_summary, width="stretch", hide_index=True, height=420)
+        render_styled_table(
+            headers=["Раздел", "Параметр", "Значение (ESD)", "Единицы"],
+            rows=summary_table_rows,
+            numeric_cols={2},
+            max_height=420,
+        )
 
     with col_right:
         phase_name_map = {ph.phase_id: ph.name for ph in result.phases.values()}
         st.markdown("**Количественный фазовый анализ (QPA)**")
-        qpa_rows = []
+        qpa_table_rows: list[list[Any]] = []
         for ph in result.phases.values():
             if not ph.active:
                 continue
@@ -563,56 +627,89 @@ def render_results_and_phases_tab(
                 if ph.weight_fraction_pct is not None
                 else "—"
             )
-            qpa_rows.append(
-                {
-                    "Фаза": ph.name,
-                    "Пр. группа": ph.space_group,
-                    "Массовая доля (wt.%)": wt_str,
-                    "R_F (%)": f"{ph.rf:.2f}" if ph.rf is not None else "—",
-                    "R_F² (%)": f"{ph.rf2:.2f}" if ph.rf2 is not None else "—",
-                    "Рефлексов": len(ph.reflections),
-                }
+            qpa_table_rows.append(
+                [
+                    ph.name,
+                    ph.space_group,
+                    wt_str,
+                    f"{ph.rf:.2f}" if ph.rf is not None else "—",
+                    f"{ph.rf2:.2f}" if ph.rf2 is not None else "—",
+                    len(ph.reflections),
+                ]
             )
-        if qpa_rows:
-            st.dataframe(pd.DataFrame(qpa_rows), width="stretch", hide_index=True)
+        if qpa_table_rows:
+            render_styled_table(
+                headers=[
+                    "Фаза",
+                    "Пр. группа",
+                    "Массовая доля (wt.%)",
+                    "R<sub>F</sub> (%)",
+                    "R<sub>F</sub>² (%)",
+                    "Рефлексов",
+                ],
+                rows=qpa_table_rows,
+                numeric_cols={2, 3, 4, 5},
+                mono_cols={1},
+            )
 
         st.markdown("**Сильные корреляции (|r| > 0.85)**")
         if result.high_correlations:
-            corr_rows = [
-                {
-                    "Параметр 1": humanize_gsas_param(c.var1, phase_name_map),
-                    "Параметр 2": humanize_gsas_param(c.var2, phase_name_map),
-                    "r": round(c.correlation, 3),
-                }
+            corr_table_rows = [
+                [
+                    humanize_gsas_param(c.var1, phase_name_map),
+                    humanize_gsas_param(c.var2, phase_name_map),
+                    f"{c.correlation:+.3f}",
+                ]
                 for c in result.high_correlations
             ]
-            st.dataframe(pd.DataFrame(corr_rows), width="stretch", hide_index=True)
+            render_styled_table(
+                headers=["Параметр 1", "Параметр 2", "<i>r</i>"],
+                rows=corr_table_rows,
+                numeric_cols={2},
+            )
         else:
             st.success("Корреляций с |r| > 0.85 не обнаружено.")
 
     atom_rows = build_atoms_rows(result, active_only=True)
     if atom_rows:
         st.markdown("**Атомные координаты и тепловые параметры (стандарт IUCr `val(esd)`)**")
-        df_atoms = pd.DataFrame(
+        atoms_table_rows = [
             [
-                {
-                    "Фаза": r.phase,
-                    "Атом": r.label,
-                    "Элем.": r.element,
-                    "Кратн.": r.mult,
-                    "x": r.x_str,
-                    "y": r.y_str,
-                    "z": r.z_str,
-                    "frac": r.frac_str,
-                    "U_iso/U_eq (Å²)": r.u_iso_str,
-                    "B_iso (Å²)": r.b_iso_str,
-                    "ADP": r.adp_type,
-                    "Флаги": r.refine_flags or "fix",
-                }
-                for r in atom_rows
+                r.phase,
+                r.label,
+                r.element,
+                r.mult,
+                r.x_str,
+                r.y_str,
+                r.z_str,
+                r.frac_str,
+                r.u_iso_str,
+                r.b_iso_str,
+                r.adp_type,
+                r.refine_flags or "fix",
             ]
+            for r in atom_rows
+        ]
+        render_styled_table(
+            headers=[
+                "Фаза",
+                "Атом",
+                "Элем.",
+                "Кратн.",
+                "<i>x</i>",
+                "<i>y</i>",
+                "<i>z</i>",
+                "frac",
+                "U<sub>iso</sub>/U<sub>eq</sub> (Å²)",
+                "B<sub>iso</sub> (Å²)",
+                "ADP",
+                "Флаги",
+            ],
+            rows=atoms_table_rows,
+            numeric_cols={3, 4, 5, 6, 7, 8, 9},
+            mono_cols={1, 10, 11},
+            max_height=380,
         )
-        st.dataframe(df_atoms, width="stretch", hide_index=True)
 
     st.divider()
     st.markdown("**Быстрая выгрузка сводки**")
@@ -647,7 +744,7 @@ def render_results_and_phases_tab(
 
     q1, q2, q3 = st.columns(3, gap="small")
     q1.download_button(
-        "📊 Сводка CSV",
+        "Сводка CSV",
         quick["summary_csv"],
         file_name="summary.csv",
         mime="text/csv",
@@ -655,7 +752,7 @@ def render_results_and_phases_tab(
         width="stretch",
     )
     q2.download_button(
-        "📑 Отчёт HTML",
+        "Отчёт HTML",
         quick["report_html"],
         file_name="report.html",
         mime="text/html",
@@ -663,7 +760,7 @@ def render_results_and_phases_tab(
         width="stretch",
     )
     q3.download_button(
-        "📈 Кривые CSV",
+        "Кривые CSV",
         quick["fit_curves_csv"],
         file_name="fit_curves.csv",
         mime="text/csv",
@@ -732,20 +829,23 @@ def render_phase_screening_and_texture_tab(
 
         shown_peaks = [p for p in peaks if p.unindexed] if only_unindexed else peaks
         if shown_peaks:
-            df_peaks = pd.DataFrame(
+            peak_table_rows = [
                 [
-                    {
-                        "2θ (°)": round(p.two_theta, 3),
-                        "d (Å)": round(p.d_spacing, 4),
-                        "I_rel (%)": round(p.rel_intensity_pct, 1),
-                        "I_obs": round(p.intensity, 1),
-                        "Фазы": ", ".join(p.matched_phases) if p.matched_phases else "—",
-                        "Статус": "Не индексирован" if p.unindexed else "Покрыт",
-                    }
-                    for p in shown_peaks
+                    f"{p.two_theta:.3f}",
+                    f"{p.d_spacing:.4f}",
+                    f"{p.rel_intensity_pct:.1f}",
+                    f"{p.intensity:.1f}",
+                    ", ".join(p.matched_phases) if p.matched_phases else "—",
+                    "Не индексирован" if p.unindexed else "Покрыт",
                 ]
+                for p in shown_peaks
+            ]
+            render_styled_table(
+                headers=["2θ (°)", "<i>d</i> (Å)", "I<sub>rel</sub> (%)", "I<sub>obs</sub>", "Фазы", "Статус"],
+                rows=peak_table_rows,
+                numeric_cols={0, 1, 2, 3},
+                max_height=340,
             )
-            st.dataframe(df_peaks, width="stretch", hide_index=True, height=340)
         else:
             st.info(
                 "Нет непокрытых пиков в текущем окне допуска."
@@ -754,7 +854,7 @@ def render_phase_screening_and_texture_tab(
             )
 
         st.download_button(
-            "📥 Скачать peaks.csv",
+            "Скачать peaks.csv",
             data=export_peaks_csv(peaks),
             file_name="peaks.csv",
             mime="text/csv",
@@ -805,21 +905,33 @@ def render_phase_screening_and_texture_tab(
                 "Проверьте усиленные/ослабленные рефлексы и рассмотрите включение March–Dollase."
             )
 
-        df_tex = pd.DataFrame(
+        tex_table_rows = [
             [
-                {
-                    "(h k l)": r.hkl_str,
-                    "2θ (°)": round(r.two_theta, 3),
-                    "d (Å)": round(r.d_spacing, 4),
-                    "Кратн.": r.mult,
-                    "Fo²": round(r.f_obs_sq, 1),
-                    "Fc²": round(r.f_calc_sq, 1),
-                    "Fo²/Fc² (норм.)": round(r.norm_ratio, 3),
-                }
-                for r in tex.strongest_reflections
+                r.hkl_str,
+                f"{r.two_theta:.3f}",
+                f"{r.d_spacing:.4f}",
+                r.mult,
+                f"{r.f_obs_sq:.1f}",
+                f"{r.f_calc_sq:.1f}",
+                f"{r.norm_ratio:.3f}",
             ]
+            for r in tex.strongest_reflections
+        ]
+        render_styled_table(
+            headers=[
+                "(<i>h k l</i>)",
+                "2θ (°)",
+                "<i>d</i> (Å)",
+                "Кратн.",
+                "F<sub>o</sub>²",
+                "F<sub>c</sub>²",
+                "F<sub>o</sub>²/F<sub>c</sub>² (норм.)",
+            ],
+            rows=tex_table_rows,
+            numeric_cols={1, 2, 3, 4, 5, 6},
+            mono_cols={0},
+            max_height=290,
         )
-        st.dataframe(df_tex, width="stretch", hide_index=True, height=280)
 
         with st.expander("Наиболее усиленные и ослабленные рефлексы", expanded=False):
             c_enh, c_sup = st.columns(2)

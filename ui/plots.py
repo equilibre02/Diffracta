@@ -12,10 +12,10 @@ from core.dron_parser import DiffractionData
 from core.gsas_engine import BraggReflection, RefinementResult
 from core.phase_analysis import ExperimentalPeak
 
-# Палитры штрихов Брэгга по фазам для светлой и тёмной тем
+# Палитры штрихов Брэгга по фазам для тёмной и светлой тем Diffracta
 PHASE_TICK_COLORS_BY_THEME: dict[str, tuple[str, ...]] = {
-    "dark": ("#60A5FA", "#FBBF24", "#A78BFA", "#34D399", "#F472B6", "#38BDF8"),
-    "light": ("#2563EB", "#D97706", "#7C3AED", "#059669", "#DB2777", "#0284C7"),
+    "dark": ("#3898EC", "#F59E0B", "#A78BFA", "#10B981", "#F472B6", "#38BDF8"),
+    "light": ("#1D78D1", "#D97706", "#7C3AED", "#059669", "#DB2777", "#0284C7"),
 }
 PHASE_TICK_COLORS: tuple[str, ...] = PHASE_TICK_COLORS_BY_THEME["dark"]
 
@@ -24,38 +24,44 @@ PLOT_PALETTES: dict[str, dict[str, str]] = {
         "template": "plotly_dark",
         "paper_bg": "rgba(0,0,0,0)",
         "plot_bg": "rgba(0,0,0,0)",
-        "grid": "#1F1F23",
-        "axis_line": "#27272A",
-        "text": "#A1A1AA",
-        "tick_text": "#71717A",
+        "grid": "#1E2635",
+        "axis_line": "#293448",
+        "text": "#94A3B8",
+        "tick_text": "#64748B",
         "legend_bg": "rgba(0, 0, 0, 0)",
-        "obs_marker": "#E4E4E7",
-        "obs_line": "rgba(228, 228, 231, 0.26)",
+        "hover_bg": "#161C27",
+        "hover_border": "#293448",
+        "hover_text": "#F1F5F9",
+        "obs_marker": "#E2E8F0",
+        "obs_line": "rgba(226, 232, 240, 0.24)",
         "calc_line": "#F43F5E",
-        "bkg_line": "#71717A",
-        "diff_line": "#2DD4BF",
-        "zero_line": "#27272A",
+        "bkg_line": "#64748B",
+        "diff_line": "#38BDF8",
+        "zero_line": "#293448",
         "excluded_fill": "rgba(244, 63, 94, 0.14)",
         "excluded_line": "rgba(244, 63, 94, 0.42)",
-        "crop_fill": "rgba(113, 113, 122, 0.20)",
+        "crop_fill": "rgba(100, 116, 139, 0.18)",
     },
     "light": {
         "template": "plotly_white",
         "paper_bg": "rgba(0,0,0,0)",
         "plot_bg": "rgba(0,0,0,0)",
-        "grid": "#F4F4F5",
-        "axis_line": "#E4E4E7",
-        "text": "#52525B",
-        "tick_text": "#71717A",
+        "grid": "#E2E8F0",
+        "axis_line": "#CBD5E1",
+        "text": "#475569",
+        "tick_text": "#64748B",
         "legend_bg": "rgba(255, 255, 255, 0)",
-        "obs_marker": "#18181B",
-        "obs_line": "rgba(24, 24, 27, 0.25)",
+        "hover_bg": "#FFFFFF",
+        "hover_border": "#CBD5E1",
+        "hover_text": "#0F172A",
+        "obs_marker": "#0F172A",
+        "obs_line": "rgba(15, 23, 42, 0.22)",
         "calc_line": "#DC2626",
-        "bkg_line": "#94A3B8",
-        "diff_line": "#0D9488",
-        "zero_line": "#E4E4E7",
-        "excluded_fill": "rgba(225, 29, 72, 0.10)",
-        "excluded_line": "rgba(225, 29, 72, 0.38)",
+        "bkg_line": "#64748B",
+        "diff_line": "#0284C7",
+        "zero_line": "#CBD5E1",
+        "excluded_fill": "rgba(220, 38, 38, 0.09)",
+        "excluded_line": "rgba(220, 38, 38, 0.36)",
         "crop_fill": "rgba(148, 163, 184, 0.16)",
     },
 }
@@ -97,11 +103,14 @@ def _add_bragg_ticks_traces(
     y_tick_labels: list[str] = []
     total = len(phase_items)
 
+    tick_size = 8.5 if total >= 4 else 10.0
+
     for idx, (ph_name, refls) in enumerate(phase_items):
         color = tick_colors[idx % len(tick_colors)]
         y_level = float(total - idx)
         y_tick_vals.append(y_level)
-        y_tick_labels.append(ph_name)
+        short_lbl = f"{ph_name[:17]}…" if len(ph_name) > 18 else ph_name
+        y_tick_labels.append(short_lbl)
 
         if refls:
             rx = [r.two_theta for r in refls]
@@ -116,7 +125,7 @@ def _add_bragg_ticks_traces(
                     name=f"hkl: {ph_name}",
                     marker={
                         "symbol": "line-ns-open",
-                        "size": 10,
+                        "size": tick_size,
                         "line": {"width": 1.4, "color": color},
                         "color": color,
                     },
@@ -207,12 +216,19 @@ def build_diffraction_figure(
     y_calc = _transform_intensity(y_calc_raw, scale_key)
     y_bkg = _transform_intensity(y_bkg_raw, scale_key)
 
+    active_phases = [ph for ph in result.phases.values() if ph.active]
+    n_phases = max(len(active_phases), 1)
+    tick_frac = min(0.22, 0.09 + 0.028 * max(0, n_phases - 1))
+    diff_frac = 0.22
+    main_frac = round(1.0 - tick_frac - diff_frac, 4)
+    eff_height = int(height) + max(0, n_phases - 3) * 26
+
     fig = make_subplots(
         rows=3,
         cols=1,
         shared_xaxes=True,
-        vertical_spacing=0.018,
-        row_heights=[0.68, 0.09, 0.23],
+        vertical_spacing=0.02,
+        row_heights=[main_frac, tick_frac, diff_frac],
     )
 
     # 1. Верхняя панель: эксперимент, расчет, фон
@@ -263,8 +279,6 @@ def build_diffraction_figure(
     _add_unindexed_peaks_trace(fig, unindexed_peaks, scale_key, t_key, row=1, col=1)
 
     # 2. Полоса штрихов Брэгга hkl отдельно для каждой активной фазы
-    active_phases = [ph for ph in result.phases.values() if ph.active]
-    n_phases = max(len(active_phases), 1)
     y_tick_vals, y_tick_labels = _add_bragg_ticks_traces(
         fig,
         [(ph.name, ph.reflections) for ph in active_phases],
@@ -321,24 +335,30 @@ def build_diffraction_figure(
 
     lo, hi = float(tth[0]), float(tth[-1])
     fig.update_layout(
-        height=height,
+        height=eff_height,
         template=pal["template"],
         paper_bgcolor=pal["paper_bg"],
         plot_bgcolor=pal["plot_bg"],
-        margin={"l": 64, "r": 18, "t": 44, "b": 46},
+        margin={"l": 72, "r": 20, "t": 50, "b": 48},
         font={
-            "family": 'Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif',
+            "family": '-apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, sans-serif',
             "size": 12,
             "color": pal["text"],
         },
         legend={
             "orientation": "h",
             "yanchor": "bottom",
-            "y": 1.01,
+            "y": 1.02,
             "xanchor": "left",
             "x": 0.0,
             "bgcolor": pal["legend_bg"],
-            "font": {"size": 11, "color": pal["text"]},
+            "font": {"size": 11.5, "color": pal["text"]},
+            "tracegroupgap": 8,
+        },
+        hoverlabel={
+            "bgcolor": pal["hover_bg"],
+            "bordercolor": pal["hover_border"],
+            "font": {"color": pal["hover_text"], "size": 12},
         },
         hovermode="closest",
         dragmode="zoom",
@@ -475,14 +495,15 @@ def build_raw_diffraction_figure(
             )
 
         lo_x, hi_x = float(tth[0]), float(tth[-1])
+        eff_raw_height = int(height) + max(0, n_phases - 3) * 24
         fig.update_layout(
-            height=height,
+            height=eff_raw_height,
             template=pal["template"],
             paper_bgcolor=pal["paper_bg"],
             plot_bgcolor=pal["plot_bg"],
-            margin={"l": 64, "r": 18, "t": 44, "b": 46},
+            margin={"l": 72, "r": 20, "t": 50, "b": 48},
             font={
-                "family": 'Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif',
+                "family": '-apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, sans-serif',
                 "size": 12,
                 "color": pal["text"],
             },
@@ -490,11 +511,17 @@ def build_raw_diffraction_figure(
             legend={
                 "orientation": "h",
                 "yanchor": "bottom",
-                "y": 1.01,
+                "y": 1.02,
                 "xanchor": "left",
                 "x": 0.0,
                 "bgcolor": pal["legend_bg"],
-                "font": {"size": 11, "color": pal["text"]},
+                "font": {"size": 11.5, "color": pal["text"]},
+                "tracegroupgap": 8,
+            },
+            hoverlabel={
+                "bgcolor": pal["hover_bg"],
+                "bordercolor": pal["hover_border"],
+                "font": {"color": pal["hover_text"], "size": 12},
             },
             hovermode="closest",
             dragmode="zoom",
@@ -575,9 +602,9 @@ def build_raw_diffraction_figure(
         template=pal["template"],
         paper_bgcolor=pal["paper_bg"],
         plot_bgcolor=pal["plot_bg"],
-        margin={"l": 64, "r": 18, "t": 34, "b": 46},
+        margin={"l": 72, "r": 20, "t": 38, "b": 48},
         font={
-            "family": 'Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif',
+            "family": '-apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, sans-serif',
             "size": 12,
             "color": pal["text"],
         },
@@ -585,12 +612,17 @@ def build_raw_diffraction_figure(
         legend={
             "orientation": "h",
             "yanchor": "bottom",
-            "y": 1.01,
+            "y": 1.02,
             "xanchor": "left",
             "x": 0.0,
             "bgcolor": pal["legend_bg"],
-            "font": {"size": 11, "color": pal["text"]},
+            "font": {"size": 11.5, "color": pal["text"]},
         } if unindexed_peaks else None,
+        hoverlabel={
+            "bgcolor": pal["hover_bg"],
+            "bordercolor": pal["hover_border"],
+            "font": {"color": pal["hover_text"], "size": 12},
+        },
         dragmode="zoom",
     )
     fig.update_xaxes(
