@@ -38,6 +38,7 @@ MANAGED_FILES: tuple[str, ...] = (
     "README.md",
     "CHANGELOG.md",
     "LICENSE",
+    "NOTICE",
     "environment.yml",
     "run.bat",
     "update.bat",

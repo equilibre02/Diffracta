@@ -1,0 +1,12 @@
+Third-Party Notice
+
+Diffracta interfaces with the GSAS-II crystallographic computation package
+(`GSASIIscriptable`), which is distributed separately under its own license by
+UChicago Argonne, LLC (https://subversion.xray.aps.anl.gov/trac/pyGSAS).
+
+If you use Diffracta in scientific publications, please cite GSAS-II:
+
+  Toby, B. H. & Von Dreele, R. B. (2013).
+  "GSAS-II: the genesis of a modern open-source all purpose crystallography
+  software package." Journal of Applied Crystallography, 46(2), 544–549.
+  https://doi.org/10.1107/S0021889813003531

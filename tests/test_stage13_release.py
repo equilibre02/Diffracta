@@ -1,8 +1,8 @@
 """Автотест верификации Этапа 13 (Публичный релиз Diffracta v1.0.0 — лицензия, CRLF .bat, install.bat, build_release.py).
 
 Проверяет:
-1. Наличие и содержание LICENSE (MIT + цитирование GSAS-II), CHANGELOG.md (1.0.0),
-   .gitattributes, install.bat, scripts/build_release.py и актуального README.md.
+1. Наличие и содержание LICENSE (чистый MIT), NOTICE (Third-Party Notice и цитирование GSAS-II),
+   CHANGELOG.md (1.0.0), .gitattributes, install.bat, scripts/build_release.py и актуального README.md.
 2. Строгий формат переводов строк CRLF (\r\n без голых \n и без UTF-8 BOM)
    для всех корневых .bat файлов (run.bat, update.bat, install.bat).
 3. Реальный запуск cmd /c install.bat --check-only (код 0 на рабочей среде, без синтаксических ошибок cmd.exe).
@@ -35,13 +35,18 @@ from core.version import APP_NAME, APP_VERSION, ENV_SCHEMA_VERSION
 
 
 def _check_release_files_and_docs() -> None:
-    print("\n[1] Проверка LICENSE, CHANGELOG.md, .gitattributes, README.md и скриптов релиза:")
+    print("\n[1] Проверка LICENSE, NOTICE, CHANGELOG.md, .gitattributes, README.md и скриптов релиза:")
     lic_path = PROJECT_ROOT / "LICENSE"
     assert lic_path.is_file(), "Отсутствует файл LICENSE!"
     lic_text = lic_path.read_text(encoding="utf-8")
     assert "MIT License" in lic_text
     assert "Diffracta Contributors" in lic_text
-    assert "GSAS-II" in lic_text and "Toby" in lic_text and "Von Dreele" in lic_text
+    assert "Third-Party Notice" not in lic_text
+
+    notice_path = PROJECT_ROOT / "NOTICE"
+    assert notice_path.is_file(), "Отсутствует файл NOTICE!"
+    notice_text = notice_path.read_text(encoding="utf-8")
+    assert "GSAS-II" in notice_text and "Toby" in notice_text and "Von Dreele" in notice_text
 
     chg_path = PROJECT_ROOT / "CHANGELOG.md"
     assert chg_path.is_file(), "Отсутствует CHANGELOG.md!"
@@ -132,6 +137,7 @@ def _check_build_release_and_apply_update_e2e() -> None:
                 "update.bat",
                 "install.bat",
                 "LICENSE",
+                "NOTICE",
                 "README.md",
                 "CHANGELOG.md",
             ):
@@ -189,6 +195,7 @@ def _check_build_release_and_apply_update_e2e() -> None:
         assert rc_upd == 0, f"Установка собранного AppCode.zip через apply_update.py вернула код {rc_upd}!"
         assert apply_update_mod.read_version_metadata(mock_install) == (APP_VERSION, ENV_SCHEMA_VERSION)
         assert (mock_install / "LICENSE").is_file()
+        assert (mock_install / "NOTICE").is_file()
         assert (mock_install / "CHANGELOG.md").is_file()
         for rel, content in protected.items():
             assert (mock_install / rel).read_bytes() == content, f"Защищённый файл {rel} повреждён!"
