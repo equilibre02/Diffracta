@@ -23,6 +23,7 @@ from core.exporter import (
     export_summary_csv,
     format_scientific_html,
     format_val_esd,
+    resolve_session_radiation,
 )
 from core.glossary import GLOSSARY, GlossaryEntry, get_glossary_entry
 from core.gsas_engine import EIGHT_PI_SQ, RefinementResult, RietveldSession
@@ -316,19 +317,32 @@ def render_kpi_row(
                     label_html=f"Объём <i>V</i> ({html.escape(ph.name)})",
                 )
         else:
-            qpa_parts = []
-            for ph in active_phases[:3]:
-                if ph.weight_fraction_pct is not None:
-                    qpa_parts.append(f"{ph.name}: {ph.weight_fraction_pct:.1f}%")
-            main_qpa = html.escape(" / ".join(qpa_parts[:2])) if qpa_parts else f"{len(active_phases)} фаз"
-            sub_qpa = html.escape(" · ".join(qpa_parts[2:])) if len(qpa_parts) > 2 else "Количественный фазовый анализ"
-            _render_kpi_card(
-                "Фазовый состав (QPA)",
-                severity_badge_html("NEUTRAL", f"{len(active_phases)} фаз", theme=theme),
-                main_qpa,
-                sub_qpa,
-                f"Zero = {current.zero.value:+.3f}°",
-            )
+            if current.mode == "lebail" or any(ph.lebail for ph in active_phases):
+                _render_kpi_card(
+                    "Фазы (Le Bail)",
+                    severity_badge_html("INFO", f"{len(active_phases)} фаз", theme=theme),
+                    f"{len(active_phases)} фаз",
+                    "QPA недоступен в режиме Le Bail",
+                    f"Zero = {current.zero.value:+.3f}°",
+                )
+            else:
+                qpa_parts = []
+                for ph in active_phases[:3]:
+                    if ph.weight_fraction_pct is not None:
+                        qpa_parts.append(f"{ph.name}: {ph.weight_fraction_pct:.1f}%")
+                main_qpa = html.escape(" / ".join(qpa_parts[:2])) if qpa_parts else "QPA недоступен"
+                sub_qpa = (
+                    html.escape(" · ".join(qpa_parts[2:]))
+                    if len(qpa_parts) > 2
+                    else ("Количественный фазовый анализ" if qpa_parts else "Проверьте вкладку Критика")
+                )
+                _render_kpi_card(
+                    "Фазовый состав (QPA)",
+                    severity_badge_html("NEUTRAL" if qpa_parts else "WARNING", f"{len(active_phases)} фаз", theme=theme),
+                    main_qpa,
+                    sub_qpa,
+                    f"Zero = {current.zero.value:+.3f}°",
+                )
 
     # 4. Карточка Научный критик
     with c4:
@@ -604,11 +618,7 @@ def render_results_and_phases_tab(
         if session.diffraction_data is not None
         else None
     )
-    radiation = (
-        session.diffraction_data.radiation
-        if session.diffraction_data is not None
-        else None
-    )
+    radiation = resolve_session_radiation(session)
     rows = build_summary_rows(result, sample_name=sample_name, radiation=radiation)
     summary_table_rows = [[r.section, r.parameter, r.value_str, r.unit] for r in rows]
 
@@ -624,7 +634,17 @@ def render_results_and_phases_tab(
 
     with col_right:
         phase_name_map = {ph.phase_id: ph.name for ph in result.phases.values()}
-        st.markdown("**Количественный фазовый анализ (QPA)**")
+        is_lebail_mode = result.mode == "lebail" or any(ph.lebail for ph in result.phases.values() if ph.active)
+        if is_lebail_mode:
+            st.markdown("**Активные фазы (режим Le Bail)**")
+            st.info(
+                "В режиме **Le Bail** структурные амплитуды не моделируются — уточняются только параметры "
+                "элементарной ячейки и профиля. Массовые доли (QPA), R_F и R_F² в этом режиме не определены."
+            )
+        else:
+            st.markdown("**Количественный фазовый анализ (QPA)**")
+            if getattr(result, "qpa_error", None):
+                st.warning(f"QPA недоступен: {result.qpa_error}")
         qpa_table_rows: list[list[Any]] = []
         for ph in result.phases.values():
             if not ph.active:
@@ -682,49 +702,59 @@ def render_results_and_phases_tab(
         else:
             st.success("Корреляций с |r| > 0.85 не обнаружено.")
 
-    atom_rows = build_atoms_rows(result, active_only=True)
-    if atom_rows:
-        st.markdown("**Атомные координаты и тепловые параметры (стандарт IUCr `val(esd)`)**")
-        atoms_table_rows = [
-            [
-                r.phase,
-                r.label,
-                r.element,
-                r.mult,
-                r.x_str,
-                r.y_str,
-                r.z_str,
-                r.frac_str,
-                r.u_iso_str,
-                r.b_iso_str,
-                r.adp_type,
-                r.refine_flags or "fix",
+    if result.mode == "lebail":
+        st.info("В режиме **Le Bail** атомные координаты и тепловые факторы не уточняются и не включаются в отчёт.")
+    else:
+        atom_rows = build_atoms_rows(result, active_only=True)
+        if atom_rows:
+            st.markdown("**Атомные координаты и тепловые параметры (стандарт IUCr `val(esd)`)**")
+            atoms_table_rows = [
+                [
+                    r.phase,
+                    r.label,
+                    r.element,
+                    r.mult,
+                    r.x_str,
+                    r.y_str,
+                    r.z_str,
+                    r.frac_str,
+                    r.u_iso_str,
+                    r.b_iso_str,
+                    r.adp_type,
+                    r.refine_flags or "fix",
+                ]
+                for r in atom_rows
             ]
-            for r in atom_rows
-        ]
-        render_styled_table(
-            headers=[
-                "Фаза",
-                "Атом",
-                "Элем.",
-                "Кратн.",
-                "<i>x</i>",
-                "<i>y</i>",
-                "<i>z</i>",
-                "frac",
-                "U<sub>iso</sub>/U<sub>eq</sub> (Å²)",
-                "B<sub>iso</sub> (Å²)",
-                "ADP",
-                "Флаги",
-            ],
-            rows=atoms_table_rows,
-            numeric_cols={3, 4, 5, 6, 7, 8, 9},
-            mono_cols={1, 10, 11},
-            max_height=380,
-        )
+            render_styled_table(
+                headers=[
+                    "Фаза",
+                    "Атом",
+                    "Элем.",
+                    "Кратн.",
+                    "<i>x</i>",
+                    "<i>y</i>",
+                    "<i>z</i>",
+                    "frac",
+                    "U<sub>iso</sub>/U<sub>eq</sub> (Å²)",
+                    "B<sub>iso</sub> (Å²)",
+                    "ADP",
+                    "Флаги",
+                ],
+                rows=atoms_table_rows,
+                numeric_cols={3, 4, 5, 6, 7, 8, 9},
+                mono_cols={1, 10, 11},
+                max_height=380,
+            )
 
     st.divider()
     st.markdown("**Быстрая выгрузка сводки**")
+    if bool(st.session_state.get("rp_result_stale", False)):
+        st.warning(
+            "Модель изменена после последнего расчёта — быстрая выгрузка заблокирована до повторного "
+            "запуска уточнения («▸ Запустить уточнение»)."
+        )
+        return
+
     cache_key = (
         session.session_name,
         int(result.step_id),
@@ -897,6 +927,14 @@ def render_phase_screening_and_texture_tab(
                 key=f"sel_tex_phase_v{state_version}",
             )
             sel_ph = next(ph for ph in active_phases if ph.name == sel_name)
+
+        if result.mode == "lebail" or sel_ph.lebail:
+            st.info(
+                f"Фаза «{sel_ph.name}» рассчитана в режиме **Le Bail**: расчётные структурные амплитуды "
+                "Fc² не моделируются, поэтому диагностика текстуры по отношению Fo²/Fc² неприменима. "
+                "Переключите режим на **Полный Ритвельд** и повторите расчёт для анализа текстуры."
+            )
+            return False
 
         tex = analyze_reflection_texture(sel_ph.reflections, top_n=25)
         if not tex.strongest_reflections:

@@ -14,6 +14,7 @@ import os
 import re
 import threading
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from typing import Any, Optional
@@ -24,6 +25,46 @@ _SEMVER_RE: re.Pattern[str] = re.compile(
     r"^[vV]?(\d+)\.(\d+)(?:\.(\d+))?(?:[-+][A-Za-z0-9_.-]+)?$"
 )
 _REPO_RE: re.Pattern[str] = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+
+ALLOWED_GITHUB_HOSTS: frozenset[str] = frozenset(
+    {
+        "github.com",
+        "api.github.com",
+        "objects.githubusercontent.com",
+        "release-assets.githubusercontent.com",
+        "codeload.github.com",
+    }
+)
+MAX_API_RESPONSE_BYTES: int = 2 * 1024 * 1024
+
+
+def is_allowed_github_url(url: Optional[str]) -> bool:
+    """Проверяет, что URL использует строго HTTPS и принадлежит allowlist-хостам GitHub."""
+    if not isinstance(url, str):
+        return False
+    raw = url.strip()
+    if not raw or any(ch.isspace() or ord(ch) < 32 for ch in raw):
+        return False
+    try:
+        parsed = urllib.parse.urlparse(raw)
+    except Exception:
+        return False
+    if parsed.scheme.lower() != "https":
+        return False
+    if parsed.username is not None or parsed.password is not None:
+        return False
+    host = (parsed.hostname or "").lower()
+    if host not in ALLOWED_GITHUB_HOSTS:
+        return False
+    return True
+
+
+def sanitize_github_url(url: Optional[str]) -> Optional[str]:
+    """Возвращает очищенный URL, если он проходит is_allowed_github_url(), иначе None."""
+    if not isinstance(url, str):
+        return None
+    cleaned = url.strip()
+    return cleaned if is_allowed_github_url(cleaned) else None
 
 
 @dataclass
@@ -81,7 +122,11 @@ def resolve_github_repo(repo: Optional[str] = None) -> str:
 
 
 def _extract_release_assets(payload: dict[str, Any]) -> tuple[Optional[str], Optional[str], Optional[str]]:
-    """Извлекает ссылки на AppCode.zip, Portable.zip и SHA256SUMS.txt из JSON релиза GitHub."""
+    """Извлекает проверенные HTTPS-ссылки на AppCode.zip, Portable.zip и SHA256SUMS.txt из JSON релиза GitHub.
+
+    Fallback на произвольный zipball_url отключён в целях безопасности: для автообновления
+    принимается только официальный ассет релиза `*AppCode*.zip`.
+    """
     code_url: Optional[str] = None
     portable_url: Optional[str] = None
     checksums_url: Optional[str] = None
@@ -92,7 +137,7 @@ def _extract_release_assets(payload: dict[str, Any]) -> tuple[Optional[str], Opt
             if not isinstance(asset, dict):
                 continue
             name = str(asset.get("name") or "").strip()
-            dl_url = str(asset.get("browser_download_url") or "").strip()
+            dl_url = sanitize_github_url(str(asset.get("browser_download_url") or ""))
             if not name or not dl_url:
                 continue
             low = name.lower()
@@ -102,11 +147,6 @@ def _extract_release_assets(payload: dict[str, Any]) -> tuple[Optional[str], Opt
                 portable_url = dl_url
             elif checksums_url is None and low == "sha256sums.txt":
                 checksums_url = dl_url
-
-    if code_url is None:
-        zipball = str(payload.get("zipball_url") or "").strip()
-        if zipball:
-            code_url = zipball
 
     return code_url, portable_url, checksums_url
 
@@ -137,7 +177,25 @@ def check_for_updates(
 
     try:
         with urllib.request.urlopen(req, timeout=float(timeout)) as resp:
-            raw_bytes = resp.read()
+            geturl_fn = getattr(resp, "geturl", None)
+            if callable(geturl_fn):
+                final_url = geturl_fn()
+                if isinstance(final_url, str) and final_url and not is_allowed_github_url(final_url):
+                    return UpdateCheckResult(
+                        status="offline",
+                        current_version=cur_ver,
+                        error_message=f"Небезопасный редирект GitHub API: {final_url!r}",
+                    )
+            try:
+                raw_bytes = resp.read(MAX_API_RESPONSE_BYTES + 1)
+            except TypeError:
+                raw_bytes = resp.read()
+            if len(raw_bytes) > MAX_API_RESPONSE_BYTES:
+                return UpdateCheckResult(
+                    status="offline",
+                    current_version=cur_ver,
+                    error_message="Превышен допустимый размер ответа GitHub API.",
+                )
         payload = json.loads(raw_bytes.decode("utf-8"))
         if not isinstance(payload, dict):
             return UpdateCheckResult(
@@ -170,7 +228,7 @@ def check_for_updates(
 
     latest_clean = f"{parsed_latest[0]}.{parsed_latest[1]}.{parsed_latest[2]}"
     code_url, portable_url, checksums_url = _extract_release_assets(payload)
-    release_url = str(payload.get("html_url") or "").strip() or (
+    release_url = sanitize_github_url(str(payload.get("html_url") or "")) or (
         f"https://github.com/{resolved_repo}/releases/latest"
     )
     release_notes = str(payload.get("body") or "").strip()

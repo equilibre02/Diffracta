@@ -80,3 +80,15 @@
 - [x] Созданы `LICENSE` (MIT + Third-Party Notice и цитирование GSAS-II Toby & Von Dreele, 2013), `CHANGELOG.md` (Keep a Changelog, `1.0.0`), расширен `.gitignore` (`/*.docx`, `/*.zip`, `/SHA256SUMS.txt`).
 - [x] Реализован сборщик релизных архивов `scripts/build_release.py` (`Diffracta-v1.0.0-AppCode.zip`, `--with-portable` → `Diffracta-v1.0.0-Windows-Portable.zip` без `env/.unpacked`, `SHA256SUMS.txt` и `release_manifest.json`), создан установщик `install.bat` (с `--check-only`) и обновлён `run.bat`.
 - [x] Обновлён финальный `README.md`, создан и пройден приёмочный тест `tests/test_stage13_release.py` (CRLF `.bat`, `install.bat --check-only`, сборка `AppCode.zip` и сквозная установка собранного архива через `apply_update.py`), подтверждён полный прогон `pytest tests/ -v` (0 ошибок, 0 пропусков).
+
+### Этап 14: Волна 1 стабилизации перед v1.1.0 (все 9 блокеров P0-01..P0-09, P1-02, UX-01, UX-02)
+- [x] **P0-01:** Явный флаг `monochromatic: bool` в `RadiationMetadata`, одноволновой `.instprm` (`Lam:`) без тихой подстановки Kα2 и синхронизация отчётов с фактическими `hist.InstrumentParameters`.
+- [x] **P0-02:** Строгое разделение Le Bail и Ритвельда (`rf=rf2=f_calc_sq=QPA=None` в Le Bail, скрытие фиктивной таблицы текстуры и атомных разделов в UI, исключение `atoms_*` и `refined_*.cif` из ZIP-пакета Le Bail).
+- [x] **P0-03:** Честный расчёт QPA в `_compute_weight_fractions_pct()` без фабрикации `50/50%` и подстановки массы `1.0`; диагностика `QPA_UNAVAILABLE` в «Научном критике».
+- [x] **P0-04:** Флаг устаревания `rp_result_stale` с очисткой кэша экспорта при любой мутации модели и блокировкой публикационного/быстрого экспорта до повторного расчёта.
+- [x] **P0-05 & P0-09:** Транслитерация + SHA-1 суффикс для не-ASCII имён сессий, staging-валидация и атомарное присваивание в `load_data()` / `load_gpx()` (с защитой от зависания `IndexGPX` и коллизии `gpxSize`), гварды `sess.hist is not None` и `tth.size > 0`.
+- [x] **P0-06 & P0-08:** Атомарные бэкапы `.tmp_backup_*` с SHA-256 манифестом, полная верификация `restore_backup()` до удаления целевых каталогов, allowlist HTTPS GitHub URL, отказ от `zipball_url` fallback, обязательный `SHA256SUMS.txt` для сетевых обновлений, лимиты скачивания и zip-bomb, проверка блокировки файлов и безопасная отложенная замена `update.bat.new` в `update.bat` (CRLF без BOM).
+- [x] **P0-07:** Корректный разбор 8-символьных полей `(I2, I6)` GSAS `CONST STD` и отказ от слепой эвристики FullProf `INS=1` с информативным `ValueError`.
+- [x] **P1-02:** Вычисление `max_shift_esd` строго по последнему циклу (`lastShifts / sigma`) без смешивания с кумулятивным `Max shft/sig`.
+- [x] **UX-01 & UX-02:** Поле «Начальный SH/L» на Шаге 3 и мягкое неблокирующее предупреждение (`P1_LARGE_ATOM_MODEL`) при добавлении фазы `P 1` с `> 50` атомами.
+- [x] Создан и пройден регрессионный набор `tests/test_stage14_p0_hardening.py` (исключительно в `tmp_path`) и полный прогон `pytest tests/ -v` (0 failed).

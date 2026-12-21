@@ -291,6 +291,9 @@ def build_publication_figure(
     y_bkg = np.asarray(result.y_bkg, dtype=np.float64)
     y_diff = np.asarray(result.y_diff, dtype=np.float64)
 
+    if tth.size == 0:
+        raise ValueError("Пустой массив данных 2theta — невозможно построить публикационный график.")
+
     if two_theta_range is not None:
         lo, hi = float(two_theta_range[0]), float(two_theta_range[1])
         if lo >= hi:
@@ -542,7 +545,7 @@ def build_summary_rows(
         SummaryRow(
             "Эксперимент",
             "Режим уточнения",
-            "Le Bail" if result.mode == "lebail" else "Ритвельд",
+            "Le Bail (бесструктурный; только ячейка и профиль)" if result.mode == "lebail" else "Ритвельд",
             "",
         )
     )
@@ -558,11 +561,13 @@ def build_summary_rows(
     rows.append(SummaryRow("Эксперимент", "Варьируемые параметры (N_vars)", str(result.metrics.n_vars), ""))
 
     if radiation is not None and radiation.lambda1 is not None:
-        rows.append(SummaryRow("Излучение", "Lambda1", f"{radiation.lambda1:.5f}", "Å"))
-        if radiation.lambda2 is not None:
+        if radiation.monochromatic or radiation.lambda2 is None:
+            rows.append(SummaryRow("Излучение", "Lambda (монохром.)", f"{radiation.lambda1:.5f}", "Å"))
+        else:
+            rows.append(SummaryRow("Излучение", "Lambda1", f"{radiation.lambda1:.5f}", "Å"))
             rows.append(SummaryRow("Излучение", "Lambda2", f"{radiation.lambda2:.5f}", "Å"))
-        if radiation.ratio is not None:
-            rows.append(SummaryRow("Излучение", "I(L2)/I(L1)", f"{radiation.ratio:.3f}", ""))
+            if radiation.ratio is not None:
+                rows.append(SummaryRow("Излучение", "I(L2)/I(L1)", f"{radiation.ratio:.3f}", ""))
 
     m = result.metrics
     if m.rwp is not None:
@@ -755,11 +760,15 @@ def build_atoms_rows(
     active_only: bool = True,
 ) -> list[AtomTableRow]:
     """Формирует строки таблицы атомных координат и U_iso/U_eq в стандарте IUCr val(esd)."""
+    if result.mode == "lebail":
+        return []
     rows: list[AtomTableRow] = []
     for ph in result.phases.values():
         if phase_name is not None and ph.name != phase_name:
             continue
         if phase_name is None and active_only and not ph.active:
+            continue
+        if ph.lebail:
             continue
         for atom in ph.atoms:
             flags = atom.refine_flags.upper()
@@ -902,6 +911,26 @@ def export_fit_curves_csv(
     return payload
 
 
+def resolve_session_radiation(session: RietveldSession) -> Optional[RadiationMetadata]:
+    """Возвращает фактическое излучение из InstrumentParameters гистограммы GSAS-II (с фолбэком на diffraction_data)."""
+    if session.gpx is not None and session.hist is not None:
+        try:
+            rad_info = session.get_radiation_info()
+            if rad_info.get("lambda1") is not None:
+                return RadiationMetadata(
+                    lambda1=rad_info.get("lambda1"),
+                    lambda2=rad_info.get("lambda2"),
+                    ratio=rad_info.get("ratio"),
+                    monochromatic=(rad_info.get("lambda2") is None),
+                )
+        except Exception:
+            pass
+    data = session.diffraction_data
+    if data is not None and data.radiation.has_wavelengths:
+        return data.radiation
+    return None
+
+
 def _resolve_report_context(
     session: RietveldSession,
     result: RefinementResult,
@@ -917,15 +946,7 @@ def _resolve_report_context(
     source_file = data.source_path.name if data is not None else "—"
     source_format = data.source_format if data is not None else "—"
 
-    radiation: Optional[RadiationMetadata] = data.radiation if (data is not None and data.radiation.has_wavelengths) else None
-    if radiation is None and session.gpx is not None:
-        rad_info = session.get_radiation_info()
-        if rad_info.get("lambda1") is not None:
-            radiation = RadiationMetadata(
-                lambda1=rad_info.get("lambda1"),
-                lambda2=rad_info.get("lambda2"),
-                ratio=rad_info.get("ratio"),
-            )
+    radiation: Optional[RadiationMetadata] = resolve_session_radiation(session)
 
     excluded = list(result.excluded_regions)
     if not excluded and session.gpx is not None:
@@ -957,9 +978,9 @@ def _resolve_report_context(
 def _format_radiation_summary(radiation: Optional[RadiationMetadata]) -> str:
     if radiation is None or radiation.lambda1 is None:
         return "—"
-    parts = [f"λ₁ = {radiation.lambda1:.5f} Å"]
-    if radiation.lambda2 is not None:
-        parts.append(f"λ₂ = {radiation.lambda2:.5f} Å")
+    if radiation.monochromatic or radiation.lambda2 is None:
+        return f"λ = {radiation.lambda1:.5f} Å (монохроматическое)"
+    parts = [f"λ₁ = {radiation.lambda1:.5f} Å", f"λ₂ = {radiation.lambda2:.5f} Å"]
     if radiation.ratio is not None:
         parts.append(f"R = {radiation.ratio:.3f}")
     return ", ".join(parts)
@@ -1469,11 +1490,8 @@ def build_export_bundle_artifacts(
         if session.diffraction_data is not None
         else None
     )
-    radiation = (
-        session.diffraction_data.radiation
-        if session.diffraction_data is not None
-        else None
-    )
+    radiation = resolve_session_radiation(session)
+    is_lebail = result.mode == "lebail"
 
     png_bytes = export_publication_plot(
         result=result,
@@ -1498,7 +1516,7 @@ def build_export_bundle_artifacts(
     md_bytes = export_summary_markdown(rows).encode("utf-8")
     tex_bytes = export_summary_latex(rows).encode("utf-8")
 
-    atom_rows = build_atoms_rows(result, active_only=True)
+    atom_rows = [] if is_lebail else build_atoms_rows(result, active_only=True)
     atoms_csv_bytes = export_atoms_csv(atom_rows) if atom_rows else b""
     atoms_tex_bytes = export_atoms_latex(atom_rows).encode("utf-8") if atom_rows else b""
 
@@ -1524,8 +1542,16 @@ def build_export_bundle_artifacts(
     try:
         gpx_file = session.export_gpx_path()
         gpx_bytes = gpx_file.read_bytes()
-        cif_files = export_phase_cifs(session, bundle_dir, active_only=True)
-        cif_bytes_map: dict[str, bytes] = {p.name: p.read_bytes() for p in cif_files.values()}
+        if is_lebail:
+            cif_bytes_map: dict[str, bytes] = {}
+        else:
+            cif_files = export_phase_cifs(session, bundle_dir, active_only=True)
+            lebail_phase_names = {ph.name for ph in result.phases.values() if ph.lebail}
+            cif_bytes_map = {
+                p.name: p.read_bytes()
+                for pname, p in cif_files.items()
+                if pname not in lebail_phase_names
+            }
 
         zip_buf = io.BytesIO()
         with zipfile.ZipFile(zip_buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
@@ -1540,23 +1566,24 @@ def build_export_bundle_artifacts(
             zf.writestr("project.gpx", gpx_bytes)
             for cif_name, cif_data in cif_bytes_map.items():
                 zf.writestr(cif_name, cif_data)
-            for ph in result.phases.values():
-                if not ph.active or not ph.atoms:
-                    continue
-                ph_rows = build_atoms_rows(result, phase_name=ph.name, active_only=False)
-                if not ph_rows:
-                    continue
-                safe_ph = _sanitize_name(ph.name)
-                zf.writestr(f"atoms_{safe_ph}.csv", export_atoms_csv(ph_rows))
-                zf.writestr(f"atoms_{safe_ph}.md", export_atoms_markdown(ph_rows).encode("utf-8"))
-                zf.writestr(
-                    f"atoms_{safe_ph}.tex",
-                    export_atoms_latex(
-                        ph_rows,
-                        caption=f"Atomic coordinates and displacement parameters for {ph.name}.",
-                        label=f"tab:atoms_{safe_ph}",
-                    ).encode("utf-8"),
-                )
+            if not is_lebail:
+                for ph in result.phases.values():
+                    if not ph.active or ph.lebail or not ph.atoms:
+                        continue
+                    ph_rows = build_atoms_rows(result, phase_name=ph.name, active_only=False)
+                    if not ph_rows:
+                        continue
+                    safe_ph = _sanitize_name(ph.name)
+                    zf.writestr(f"atoms_{safe_ph}.csv", export_atoms_csv(ph_rows))
+                    zf.writestr(f"atoms_{safe_ph}.md", export_atoms_markdown(ph_rows).encode("utf-8"))
+                    zf.writestr(
+                        f"atoms_{safe_ph}.tex",
+                        export_atoms_latex(
+                            ph_rows,
+                            caption=f"Atomic coordinates and displacement parameters for {ph.name}.",
+                            label=f"tab:atoms_{safe_ph}",
+                        ).encode("utf-8"),
+                    )
         zip_bytes = zip_buf.getvalue()
     finally:
         shutil.rmtree(bundle_dir, ignore_errors=True)

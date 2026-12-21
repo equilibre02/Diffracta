@@ -140,16 +140,17 @@ def _check_dat_dialects_and_edge_cases(work_dir: Path) -> None:
     assert d_step10.num_points == 20
     assert math.isclose(d_step10.two_theta_max, 10.38, abs_tol=1e-7)
 
-    # 1.5 Диалект 3: FullProf INS=0 с парами (I, esd)
+    # 1.5 Диалект 3: неоднозначный 2-значный step-scan (FullProf INS=1 vs (I, esd)) честно отклоняется (P0-07)
     p_step_esd = work_dir / "fp_step_iesd.dat"
     p_step_esd.write_text(
         "10.00 0.02 10.08\n100 10  120 11  140 12  130 11.4  110 10.5\n",
         encoding="utf-8",
     )
-    d_step_esd = parse_dat(p_step_esd)
-    assert d_step_esd.source_format == "dat_fullprof_step"
-    assert d_step_esd.num_points == 5 and d_step_esd.esd is not None
-    assert math.isclose(float(d_step_esd.esd[2]), 12.0)
+    try:
+        parse_dat(p_step_esd)
+        raise AssertionError("Ожидался ValueError для неоднозначного 2-значного step-scan (INS=1 vs I/sigma)")
+    except ValueError as exc:
+        assert "INS=1" in str(exc)
 
     # 1.6 Округленный шаг в стиле Li3V2(PO4)3.dat: 10  0.0144  140.0033 (9004 точек)
     p_lvp = work_dir / "Li3V2_PO4_3_sim.dat"
@@ -184,12 +185,12 @@ def _check_dat_dialects_and_edge_cases(work_dir: Path) -> None:
     assert d_dron_dat.num_points == 5195
     assert d_dron_dat.radiation.lambda1 is not None
 
-    # 1.8 Диалект 2: GSAS BANK CONST (STD, ESD) и FXYE
+    # 1.8 Диалект 2: GSAS BANK CONST (STD — 8-символьные поля I2+I6, ESD) и FXYE
     p_gsas_std = work_dir / "gsas_const_std.dat"
     p_gsas_std.write_text(
         "  10.000  0.020  10.080  Test GSAS STD\n"
         "BANK 1  5  1 CONST 1000 2.0 0 0 STD\n"
-        "   100   120   140   130   110\n",
+        "     100     120     140     130     110\n",
         encoding="utf-8",
     )
     d_gstd = parse_dat(p_gsas_std)

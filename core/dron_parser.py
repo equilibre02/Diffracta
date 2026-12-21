@@ -68,6 +68,25 @@ class RadiationMetadata:
     lambda2: Optional[float] = None
     lambdam: Optional[float] = None
     ratio: Optional[float] = None
+    monochromatic: bool = False
+
+    def __post_init__(self) -> None:
+        if self.lambda1 is None:
+            return
+        self.lambda1 = float(self.lambda1)
+        if (
+            self.monochromatic
+            or self.lambda2 is None
+            or float(self.lambda2) <= 0.0
+            or abs(float(self.lambda2) - self.lambda1) < 1e-6
+        ):
+            self.monochromatic = True
+            self.lambda2 = None
+            self.ratio = None
+        else:
+            self.lambda2 = float(self.lambda2)
+            if self.ratio is not None:
+                self.ratio = float(self.ratio)
 
     @property
     def has_wavelengths(self) -> bool:
@@ -154,6 +173,7 @@ class GSASInstPrm:
     lam1: float = DEFAULT_CU_KA_LAM1
     lam2: Optional[float] = DEFAULT_CU_KA_LAM2
     ratio: Optional[float] = DEFAULT_CU_KA_RATIO
+    monochromatic: bool = False
     zero: float = 0.0
     polariz: float = 0.5
     azimuth: float = 0.0
@@ -177,7 +197,13 @@ class GSASInstPrm:
             "Type": self.inst_type,
             "Bank": self.bank,
         }
-        if self.lam2 is not None and self.lam2 > 0:
+        is_mono = (
+            self.monochromatic
+            or self.lam2 is None
+            or self.lam2 <= 0.0
+            or abs(self.lam2 - self.lam1) < 1e-6
+        )
+        if not is_mono:
             params["Lam1"] = self.lam1
             params["Lam2"] = self.lam2
             params["I(L2)/I(L1)"] = self.ratio if self.ratio is not None else 0.5
@@ -308,7 +334,10 @@ def _finalize_diffraction_arrays(
 
 def _extract_radiation_from_lines(lines: list[str]) -> RadiationMetadata:
     """Извлекает опциональные длины волн (WAVE / Lambda1 / Lambda2 / R) из шапки файла."""
-    radiation = RadiationMetadata()
+    lam1: Optional[float] = None
+    lam2: Optional[float] = None
+    lamm: Optional[float] = None
+    ratio: Optional[float] = None
     re_lam1 = re.compile(r"^Lambda1\s*[=:]\s*([+-]?\d+(?:[.,]\d+)?(?:[eEdD][+-]?\d+)?)", re.IGNORECASE)
     re_lam2 = re.compile(r"^Lambda2\s*[=:]\s*([+-]?\d+(?:[.,]\d+)?(?:[eEdD][+-]?\d+)?)", re.IGNORECASE)
     re_lamm = re.compile(r"^Lambdam\s*[=:]\s*([+-]?\d+(?:[.,]\d+)?(?:[eEdD][+-]?\d+)?)", re.IGNORECASE)
@@ -328,23 +357,25 @@ def _extract_radiation_from_lines(lines: list[str]) -> RadiationMetadata:
                 except ValueError:
                     break
             if len(nums) >= 1 and 0.1 < nums[0] < 10.0:
-                radiation.lambda1 = nums[0]
+                lam1 = nums[0]
             if len(nums) >= 2 and 0.1 < nums[1] < 10.0:
-                radiation.lambda2 = nums[1]
+                lam2 = nums[1]
+            elif len(nums) >= 2 and nums[1] <= 0.0:
+                lam2 = 0.0
             if len(nums) >= 3 and 0.0 <= nums[2] <= 2.0:
-                radiation.ratio = nums[2]
+                ratio = nums[2]
             continue
 
         if m := re_lam1.match(cleaned):
-            radiation.lambda1 = _parse_float(m.group(1))
+            lam1 = _parse_float(m.group(1))
         elif m := re_lam2.match(cleaned):
-            radiation.lambda2 = _parse_float(m.group(1))
+            lam2 = _parse_float(m.group(1))
         elif m := re_lamm.match(cleaned):
-            radiation.lambdam = _parse_float(m.group(1))
+            lamm = _parse_float(m.group(1))
         elif m := re_ratio.match(cleaned):
-            radiation.ratio = _parse_float(m.group(1))
+            ratio = _parse_float(m.group(1))
 
-    return radiation
+    return RadiationMetadata(lambda1=lam1, lambda2=lam2, lambdam=lamm, ratio=ratio)
 
 
 def read_text_auto_encoding(file_path: Path) -> tuple[str, str]:
@@ -441,7 +472,10 @@ def parse_dron_txt(file_path: Path) -> DiffractionData:
 
     timestamp: Optional[str] = None
     sample_name: Optional[str] = None
-    radiation = RadiationMetadata()
+    lam1: Optional[float] = None
+    lam2: Optional[float] = None
+    lamm: Optional[float] = None
+    ratio: Optional[float] = None
 
     data_start_idx: Optional[int] = None
 
@@ -469,22 +503,24 @@ def parse_dron_txt(file_path: Path) -> DiffractionData:
             sample_name = m.group(1).strip()
             continue
         if m := re_lam1.match(stripped):
-            radiation.lambda1 = _parse_float(m.group(1))
+            lam1 = _parse_float(m.group(1))
             continue
         if m := re_lam2.match(stripped):
-            radiation.lambda2 = _parse_float(m.group(1))
+            lam2 = _parse_float(m.group(1))
             continue
         if m := re_lamm.match(stripped):
-            radiation.lambdam = _parse_float(m.group(1))
+            lamm = _parse_float(m.group(1))
             continue
         if m := re_ratio.match(stripped):
-            radiation.ratio = _parse_float(m.group(1))
+            ratio = _parse_float(m.group(1))
             continue
 
         # Если маркер "Result vector" отсутствует, определяем начало числовых данных напрямую
         if _split_numeric_row(stripped) is not None:
             data_start_idx = idx
             break
+
+    radiation = RadiationMetadata(lambda1=lam1, lambda2=lam2, lambdam=lamm, ratio=ratio)
 
     if data_start_idx is None:
         raise ValueError(f"Не удалось найти табличные данные 2Theta/I в файле ДРОН-8Т: {path}")
@@ -613,15 +649,19 @@ def _parse_dat_gsas_bank(
     radiation = _extract_radiation_from_lines(lines[:bank_idx])
 
     data_lines: list[str] = []
+    raw_data_lines: list[str] = []
     for raw_line in lines[bank_idx + 1 :]:
+        if "\x1a" in raw_line:
+            break
         stripped = raw_line.strip()
         if not stripped:
             continue
-        if re.match(r"^BANK\b", stripped, re.IGNORECASE):
+        if re.match(r"^(?:BANK|TIME_MAP)\b", stripped, re.IGNORECASE):
             break
         if stripped[0] in ("#", "!", "'", ";"):
             continue
         data_lines.append(stripped)
+        raw_data_lines.append(raw_line.rstrip("\r\n"))
 
     if "FXYE" in upper_tokens:
         tth_list: list[float] = []
@@ -664,14 +704,13 @@ def _parse_dat_gsas_bank(
         tail_tokens = upper_tokens[c_idx + 1 :]
         is_esd = "ESD" in tail_tokens
 
-        flat_vals: list[float] = []
-        for dline in data_lines:
-            nums = _parse_line_floats_general(dline)
-            if nums is None:
-                raise ValueError(f"Некорректная строка данных GSAS BANK в {path.name}: {dline!r}")
-            flat_vals.extend(nums)
-
         if is_esd:
+            flat_vals: list[float] = []
+            for dline in data_lines:
+                nums = _parse_line_floats_general(dline)
+                if nums is None:
+                    raise ValueError(f"Некорректная строка данных GSAS BANK в {path.name}: {dline!r}")
+                flat_vals.extend(nums)
             if n_chan > 0 and len(flat_vals) >= 2 * n_chan:
                 flat_vals = flat_vals[: 2 * n_chan]
             if len(flat_vals) < 4 or len(flat_vals) % 2 != 0:
@@ -679,10 +718,53 @@ def _parse_dat_gsas_bank(
             intensity_arr = np.asarray(flat_vals[0::2], dtype=np.float64)
             esd_arr: Optional[np.ndarray] = np.asarray(flat_vals[1::2], dtype=np.float64)
         else:
-            if n_chan > 0 and len(flat_vals) >= n_chan:
-                flat_vals = flat_vals[:n_chan]
-            intensity_arr = np.asarray(flat_vals, dtype=np.float64)
-            esd_arr = None
+            # Стандарт GSAS CONST STD: 10 фиксированных 8-символьных полей (I2 счетчик/вес + I6 интенсивность)
+            std_intensities: list[float] = []
+            std_counts: list[int] = []
+            for raw_dline in raw_data_lines:
+                line_80 = raw_dline[:80]
+                for pos in range(0, len(line_80), 8):
+                    chunk = line_80[pos : pos + 8]
+                    if not chunk.strip():
+                        if not line_80[pos:].strip():
+                            break
+                        continue
+                    cnt_raw = chunk[:2].strip()
+                    val_raw = chunk[2:8].strip()
+                    if not val_raw:
+                        raise ValueError(
+                            f"Некорректное 8-символьное поле GSAS STD (I2, I6) в {path.name}: {chunk!r} "
+                            f"(строка: {raw_dline!r})"
+                        )
+                    try:
+                        ni = int(cnt_raw) if cnt_raw else 1
+                    except ValueError as exc:
+                        raise ValueError(
+                            f"Некорректный счетчик I2 в GSAS STD ({path.name}): {chunk!r}"
+                        ) from exc
+                    if ni <= 0:
+                        ni = 1
+                    try:
+                        yi = _parse_fortran_float(val_raw)
+                    except ValueError as exc:
+                        raise ValueError(
+                            f"Некорректная интенсивность I6 в GSAS STD ({path.name}): {chunk!r}"
+                        ) from exc
+                    std_counts.append(ni)
+                    std_intensities.append(yi)
+                    if n_chan > 0 and len(std_intensities) >= n_chan:
+                        break
+                if n_chan > 0 and len(std_intensities) >= n_chan:
+                    break
+
+            if len(std_intensities) < 2:
+                raise ValueError(f"Недостаточно точек данных GSAS STD ({len(std_intensities)}) в {path.name}.")
+            intensity_arr = np.asarray(std_intensities, dtype=np.float64)
+            counts_arr = np.asarray(std_counts, dtype=np.float64)
+            if np.any(counts_arr > 1.0):
+                esd_arr = np.sqrt(np.where(intensity_arr > 0.0, intensity_arr / counts_arr, 1.0))
+            else:
+                esd_arr = None
 
         t0_deg = start_cdeg / 100.0
         step_deg = step_cdeg / 100.0
@@ -810,19 +892,20 @@ def parse_dat(file_path: Path) -> DiffractionData:
             raise ValueError(f"Слишком мало значений интенсивности ({len(values)}) в step-scan файле: {path}")
 
         n_expected = int(round((t_end - t_start) / step_hdr)) + 1
-        esd_arr: Optional[np.ndarray] = None
         if len(values) >= 4 and len(values) % 2 == 0 and n_expected >= 2:
             half = len(values) // 2
             if (
-                abs(half - n_expected) / max(n_expected, 1) <= 0.02
+                abs(half - n_expected) / max(n_expected, 1) <= 0.05
                 and abs(len(values) - n_expected) / max(n_expected, 1) > 0.2
             ):
-                intensity_arr = np.asarray(values[0::2], dtype=np.float64)
-                esd_arr = np.asarray(values[1::2], dtype=np.float64)
-            else:
-                intensity_arr = np.asarray(values, dtype=np.float64)
-        else:
-            intensity_arr = np.asarray(values, dtype=np.float64)
+                raise ValueError(
+                    f"Файл {path.name!r} содержит 2 значения на шаг 2θ ({len(values)} значений при "
+                    f"ожидаемых {n_expected} точках): подформат FullProf INS=1 (пары N_det, I_avg) "
+                    "невозможно однозначно отличить от пар (I, sigma) без явного заголовка. "
+                    "Экспортируйте данные в 3-колоночный .xye (2θ I σ) или GSAS BANK (ESD/FXYE)."
+                )
+        intensity_arr = np.asarray(values, dtype=np.float64)
+        esd_arr: Optional[np.ndarray] = None
 
         n_pts = int(intensity_arr.size)
         step_span = (t_end - t_start) / max(n_pts - 1, 1)
@@ -1028,6 +1111,11 @@ def parse_fullprof_irf(irf_path: Path) -> FullProfIRF:
                 lambda1, lambda2, ratio = nums[0], None, None
             else:
                 raise ValueError(f"Некорректная строка WAVE в {path.name}: {active!r}")
+            if lambda1 is not None and (
+                lambda2 is None or lambda2 <= 0.0 or abs(lambda2 - lambda1) < 1e-6
+            ):
+                lambda2 = None
+                ratio = None
 
         elif keyword == "PROF":
             if len(tokens) < 2:
@@ -1225,27 +1313,37 @@ def convert_irf_to_instprm(
 
     # Приоритет длин волн: экспериментальный .txt / radiation_override > приборный .irf
     if radiation_override is not None and radiation_override.lambda1 is not None:
-        lam1 = radiation_override.lambda1
-        if radiation_override.lambda2 is not None and radiation_override.lambda2 > 0:
-            lam2 = radiation_override.lambda2
-        elif irf.lambda2 is not None and abs(irf.lambda1 - lam1) < 0.02:
-            lam2 = irf.lambda2
-        else:
+        lam1 = float(radiation_override.lambda1)
+        is_mono = bool(
+            radiation_override.monochromatic
+            or radiation_override.lambda2 is None
+            or float(radiation_override.lambda2) <= 0.0
+            or abs(float(radiation_override.lambda2) - lam1) < 1e-6
+        )
+        if is_mono:
             lam2 = None
-
-        if lam2 is None:
             ratio = None
         else:
+            lam2 = float(radiation_override.lambda2)
             ratio = (
-                radiation_override.ratio
+                float(radiation_override.ratio)
                 if radiation_override.ratio is not None
                 else (irf.ratio if irf.ratio is not None else 0.5)
             )
         wavelength_source = "experiment"
     else:
-        lam1 = irf.lambda1
-        lam2 = irf.lambda2
-        ratio = irf.ratio if (lam2 is not None and irf.ratio is not None) else (0.5 if lam2 else None)
+        lam1 = float(irf.lambda1)
+        is_mono = bool(
+            irf.lambda2 is None
+            or float(irf.lambda2) <= 0.0
+            or abs(float(irf.lambda2) - lam1) < 1e-6
+        )
+        if is_mono:
+            lam2 = None
+            ratio = None
+        else:
+            lam2 = float(irf.lambda2)
+            ratio = float(irf.ratio) if irf.ratio is not None else 0.5
         wavelength_source = "irf"
 
     if irf.nprof == 7:
@@ -1289,6 +1387,7 @@ def convert_irf_to_instprm(
         lam1=lam1,
         lam2=lam2,
         ratio=ratio,
+        monochromatic=(lam2 is None),
         zero=0.0,
         polariz=polariz,
         azimuth=0.0,
@@ -1425,19 +1524,20 @@ def create_default_instprm(
             return result.instprm
 
     if radiation_override and radiation_override.lambda1 is not None:
-        lam1 = radiation_override.lambda1
-        if radiation_override.lambda2 is not None and radiation_override.lambda2 > 0:
-            lam2 = radiation_override.lambda2
-        elif abs(DEFAULT_CU_KA_LAM1 - lam1) < 0.02:
-            lam2 = DEFAULT_CU_KA_LAM2
-        else:
+        lam1 = float(radiation_override.lambda1)
+        is_mono = bool(
+            radiation_override.monochromatic
+            or radiation_override.lambda2 is None
+            or float(radiation_override.lambda2) <= 0.0
+            or abs(float(radiation_override.lambda2) - lam1) < 1e-6
+        )
+        if is_mono:
             lam2 = None
-
-        if lam2 is None:
             ratio = None
         else:
+            lam2 = float(radiation_override.lambda2)
             ratio = (
-                radiation_override.ratio
+                float(radiation_override.ratio)
                 if radiation_override.ratio is not None
                 else DEFAULT_CU_KA_RATIO
             )
@@ -1456,6 +1556,7 @@ def create_default_instprm(
         lam1=lam1,
         lam2=lam2,
         ratio=ratio,
+        monochromatic=(lam2 is None),
         polariz=0.5,
         U=2.0,
         V=-2.0,

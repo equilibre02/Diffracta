@@ -31,7 +31,13 @@ PROJECT_ROOT: Path = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from core.updater import UpdateCheckResult, check_for_updates, is_newer_version, resolve_github_repo
+from core.updater import (
+    UpdateCheckResult,
+    check_for_updates,
+    is_allowed_github_url,
+    is_newer_version,
+    resolve_github_repo,
+)
 
 MANAGED_FILES: tuple[str, ...] = (
     "app.py",
@@ -65,6 +71,12 @@ PROTECTED_DIRS: frozenset[str] = frozenset(
 
 BACKUP_DIR_NAME: str = ".update_backup"
 MAX_BACKUPS: int = 3
+REQUIRED_BACKUP_MARKERS: tuple[str, ...] = ("core", "ui", "app.py")
+
+MAX_CODE_ARCHIVE_BYTES: int = 50 * 1024 * 1024  # 50 МБ
+MAX_CHECKSUMS_BYTES: int = 1 * 1024 * 1024  # 1 МБ
+MAX_ZIP_FILES: int = 2000
+MAX_ZIP_UNCOMPRESSED_BYTES: int = 150 * 1024 * 1024  # 150 МБ
 
 SELF_CHECK_MODULES: tuple[str, ...] = (
     "core.version",
@@ -206,16 +218,57 @@ def read_version_metadata(root_dir: Path) -> tuple[str, int]:
     return app_version, env_schema
 
 
-def _safe_extract_zip(archive_path: Path, extract_dir: Path) -> Path:
-    """Распаковывает ZIP во временную папку с защитой от Zip-Slip и находит корень кода."""
+def _safe_extract_zip(
+    archive_path: Path,
+    extract_dir: Path,
+    max_files: int = MAX_ZIP_FILES,
+    max_uncompressed_bytes: int = MAX_ZIP_UNCOMPRESSED_BYTES,
+) -> Path:
+    """Распаковывает ZIP во временную папку с защитой от Zip-Slip, симлинков и zip-bomb."""
     extract_root = Path(extract_dir).resolve()
     try:
         with zipfile.ZipFile(archive_path, "r") as zf:
-            for member in zf.infolist():
+            infos = zf.infolist()
+            if len(infos) > int(max_files):
+                raise UpdateError(
+                    f"Слишком много файлов в архиве ({len(infos)} > {int(max_files)}): "
+                    "возможная zip-бомба."
+                )
+
+            declared_total = 0
+            for member in infos:
+                mode = (member.external_attr >> 16) & 0o170000
+                if mode == 0o120000:
+                    raise UpdateError(f"Символические ссылки в архиве запрещены: {member.filename!r}")
                 member_path = (extract_root / member.filename).resolve()
                 if extract_root != member_path and extract_root not in member_path.parents:
                     raise UpdateError(f"Небезопасный путь в архиве (Zip-Slip): {member.filename!r}")
-            zf.extractall(extract_root)
+                declared_total += max(0, int(member.file_size))
+                if declared_total > int(max_uncompressed_bytes):
+                    raise UpdateError(
+                        f"Превышен допустимый распакованный размер архива "
+                        f"({declared_total} > {int(max_uncompressed_bytes)} байт): возможная zip-бомба."
+                    )
+
+            actual_total = 0
+            for member in infos:
+                member_path = (extract_root / member.filename).resolve()
+                if member.is_dir():
+                    member_path.mkdir(parents=True, exist_ok=True)
+                    continue
+                member_path.parent.mkdir(parents=True, exist_ok=True)
+                with zf.open(member, "r") as src_f, member_path.open("wb") as dst_f:
+                    while True:
+                        chunk = src_f.read(65536)
+                        if not chunk:
+                            break
+                        actual_total += len(chunk)
+                        if actual_total > int(max_uncompressed_bytes):
+                            raise UpdateError(
+                                f"Превышен фактический распакованный размер архива "
+                                f"(> {int(max_uncompressed_bytes)} байт): возможная zip-бомба."
+                            )
+                        dst_f.write(chunk)
     except zipfile.BadZipFile as exc:
         raise UpdateError(f"Повреждённый ZIP-архив: {archive_path}") from exc
 
@@ -223,7 +276,7 @@ def _safe_extract_zip(archive_path: Path, extract_dir: Path) -> Path:
     if (extract_root / "app.py").exists() or (extract_root / "core" / "version.py").exists():
         return extract_root
 
-    # Вложенная корневая папка (GitHub zipball_url: owner-Diffracta-sha/)
+    # Вложенная корневая папка (например, релизный архив с одним верхним каталогом)
     subdirs = [p for p in extract_root.iterdir() if p.is_dir() and not p.name.startswith("__MACOSX")]
     if len(subdirs) == 1:
         sub = subdirs[0]
@@ -283,11 +336,94 @@ def _backup_sort_key(backup_dir: Path) -> tuple[float, float, str]:
     return (primary_ts, secondary_ts, backup_dir.name)
 
 
+def _is_valid_backup_meta_quick(backup_dir: Path) -> bool:
+    """Быстрая проверка структуры бэкапа для _list_backups() без чтения всех файлов."""
+    if not backup_dir.is_dir() or backup_dir.name.startswith(".tmp_"):
+        return False
+    meta_path = backup_dir / "backup_meta.json"
+    if not meta_path.is_file():
+        return False
+    try:
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    except Exception:
+        return False
+    if not isinstance(meta, dict):
+        return False
+    file_hashes = meta.get("file_hashes")
+    if not isinstance(file_hashes, dict) or not file_hashes:
+        return False
+    backed_files = meta.get("backed_files")
+    backed_dirs = meta.get("backed_dirs")
+    if not isinstance(backed_files, list) or not isinstance(backed_dirs, list):
+        return False
+    for marker in REQUIRED_BACKUP_MARKERS:
+        if not (backup_dir / marker).exists():
+            return False
+    return True
+
+
+def verify_backup_integrity(backup_dir: Path) -> dict[str, Any]:
+    """Полностью проверяет целостность бэкапа (backup_meta.json, ключевые маркеры и SHA-256 всех файлов)."""
+    bdir = Path(backup_dir).resolve()
+    if not bdir.is_dir():
+        raise UpdateError(f"Папка резервной копии не найдена: {bdir}")
+    if bdir.name.startswith(".tmp_"):
+        raise UpdateError(f"Резервная копия незавершена (временный каталог): {bdir.name}")
+
+    meta_path = bdir / "backup_meta.json"
+    if not meta_path.is_file():
+        raise UpdateError(f"Резервная копия повреждена (отсутствует backup_meta.json): {bdir.name}")
+    try:
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        raise UpdateError(f"Не удалось прочитать backup_meta.json в {bdir.name}: {exc}") from exc
+
+    if not isinstance(meta, dict):
+        raise UpdateError(f"Некорректный формат backup_meta.json в {bdir.name}.")
+
+    backed_files = meta.get("backed_files")
+    backed_dirs = meta.get("backed_dirs")
+    file_hashes = meta.get("file_hashes")
+    if not isinstance(backed_files, list) or not isinstance(backed_dirs, list):
+        raise UpdateError(f"В backup_meta.json отсутствуют списки backed_files/backed_dirs ({bdir.name}).")
+    if not isinstance(file_hashes, dict) or not file_hashes:
+        raise UpdateError(f"В backup_meta.json отсутствуют контрольные суммы SHA-256 ({bdir.name}).")
+
+    for marker in REQUIRED_BACKUP_MARKERS:
+        marker_path = bdir / marker
+        if not marker_path.exists():
+            raise UpdateError(
+                f"Резервная копия {bdir.name} неполна: отсутствует обязательный элемент '{marker}'."
+            )
+
+    for fname in backed_files:
+        if not (bdir / str(fname)).is_file():
+            raise UpdateError(f"В резервной копии {bdir.name} отсутствует заявленный файл '{fname}'.")
+    for dname in backed_dirs:
+        if not (bdir / str(dname)).is_dir():
+            raise UpdateError(f"В резервной копии {bdir.name} отсутствует заявленный каталог '{dname}'.")
+
+    for rel_str, expected_sha in file_hashes.items():
+        if not isinstance(rel_str, str) or not isinstance(expected_sha, str):
+            raise UpdateError(f"Некорректная запись хэша в backup_meta.json ({bdir.name}).")
+        fpath = (bdir / rel_str).resolve()
+        if bdir not in fpath.parents or not fpath.is_file():
+            raise UpdateError(f"Файл '{rel_str}' из backup_meta.json отсутствует в {bdir.name}.")
+        actual_sha = compute_sha256(fpath)
+        if actual_sha != expected_sha.lower():
+            raise UpdateError(
+                f"Повреждён файл '{rel_str}' в резервной копии {bdir.name}: "
+                f"ожидался SHA-256 {expected_sha}, получен {actual_sha}."
+            )
+
+    return meta
+
+
 def _list_backups(target_dir: Path) -> list[Path]:
     backup_root = Path(target_dir) / BACKUP_DIR_NAME
     if not backup_root.exists():
         return []
-    dirs = [p for p in backup_root.iterdir() if p.is_dir()]
+    dirs = [p for p in backup_root.iterdir() if _is_valid_backup_meta_quick(p)]
     return sorted(dirs, key=_backup_sort_key)
 
 
@@ -301,83 +437,200 @@ def prune_old_backups(target_dir: Path, keep: int = MAX_BACKUPS) -> None:
 
 
 def create_backup(target_dir: Path, old_version: str) -> Path:
-    """Создаёт резервную копию всех текущих MANAGED_FILES и MANAGED_DIRS в .update_backup/."""
-    target = Path(target_dir)
+    """Атомарно создаёт резервную копию MANAGED_FILES и MANAGED_DIRS с SHA-256 манифестом.
+
+    Копирование выполняется во временную папку `.tmp_backup_<ts>_<pid>`, затем записывается
+    `backup_meta.json` с SHA-256 всех файлов, и только после этого каталог атомарно переименовывается.
+    """
+    target = Path(target_dir).resolve()
     backup_root = target / BACKUP_DIR_NAME
     backup_root.mkdir(parents=True, exist_ok=True)
 
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-    backup_dir = backup_root / f"v{_safe_tag_fragment(old_version)}_{stamp}"
-    backup_dir.mkdir(parents=True, exist_ok=False)
+    tmp_dir = backup_root / f".tmp_backup_{stamp}_{os.getpid()}"
+    final_dir = backup_root / f"v{_safe_tag_fragment(old_version)}_{stamp}"
+    tmp_dir.mkdir(parents=True, exist_ok=False)
 
-    backed_files: list[str] = []
-    backed_dirs: list[str] = []
+    try:
+        backed_files: list[str] = []
+        backed_dirs: list[str] = []
 
-    for fname in MANAGED_FILES:
-        if fname in PROTECTED_DIRS:
-            continue
-        src = target / fname
-        if src.is_file():
-            shutil.copy2(src, backup_dir / fname)
-            backed_files.append(fname)
+        for fname in MANAGED_FILES:
+            if fname in PROTECTED_DIRS:
+                continue
+            src = target / fname
+            if src.is_file():
+                shutil.copy2(src, tmp_dir / fname)
+                backed_files.append(fname)
 
-    for dname in MANAGED_DIRS:
-        if dname in PROTECTED_DIRS:
-            continue
-        src_dir = target / dname
-        if src_dir.is_dir():
-            shutil.copytree(src_dir, backup_dir / dname, ignore=_ignore_pycache)
-            backed_dirs.append(dname)
+        for dname in MANAGED_DIRS:
+            if dname in PROTECTED_DIRS:
+                continue
+            src_dir = target / dname
+            if src_dir.is_dir():
+                shutil.copytree(src_dir, tmp_dir / dname, ignore=_ignore_pycache)
+                backed_dirs.append(dname)
 
-    meta = {
-        "old_version": old_version,
-        "created_at": datetime.now().isoformat(timespec="microseconds"),
-        "backed_files": backed_files,
-        "backed_dirs": backed_dirs,
-    }
-    (backup_dir / "backup_meta.json").write_text(
-        json.dumps(meta, ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
+        file_hashes: dict[str, str] = {}
+        for item in sorted(tmp_dir.rglob("*")):
+            if item.is_file() and item.name != "backup_meta.json":
+                rel = item.relative_to(tmp_dir).as_posix()
+                file_hashes[rel] = compute_sha256(item)
+
+        required_markers = [m for m in REQUIRED_BACKUP_MARKERS if (tmp_dir / m).exists()]
+        meta = {
+            "schema_version": 2,
+            "old_version": old_version,
+            "created_at": datetime.now().isoformat(timespec="microseconds"),
+            "backed_files": backed_files,
+            "backed_dirs": backed_dirs,
+            "required_markers": required_markers,
+            "file_hashes": file_hashes,
+        }
+        (tmp_dir / "backup_meta.json").write_text(
+            json.dumps(meta, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+
+        # Атомарная публикация завершённого бэкапа
+        os.replace(tmp_dir, final_dir)
+    except BaseException:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        raise
+
     prune_old_backups(target, keep=MAX_BACKUPS)
-    return backup_dir
+    return final_dir
 
 
-def restore_backup(target_dir: Path, backup_dir: Path) -> str:
-    """Восстанавливает MANAGED_FILES и MANAGED_DIRS из указанного бэкапа, не трогая PROTECTED_DIRS."""
-    target = Path(target_dir)
-    bdir = Path(backup_dir)
-    if not bdir.is_dir():
-        raise UpdateError(f"Папка резервной копии не найдена: {bdir}")
+def _should_defer_update_bat(defer_self_bat: Optional[bool] = None) -> bool:
+    if defer_self_bat is not None:
+        return bool(defer_self_bat)
+    return os.name == "nt" and os.environ.get("DIFFRACTA_RUNNING_IN_UPDATE_BAT") == "1"
 
+
+def restore_backup(
+    target_dir: Path,
+    backup_dir: Path,
+    defer_self_bat: Optional[bool] = None,
+) -> str:
+    """Восстанавливает MANAGED_FILES и MANAGED_DIRS из бэкапа после полной проверки SHA-256."""
+    target = Path(target_dir).resolve()
+    bdir = Path(backup_dir).resolve()
+
+    # 1. Сначала полная верификация целостности бэкапа ДО любых изменений в target_dir!
+    verify_backup_integrity(bdir)
+    defer_bat = _should_defer_update_bat(defer_self_bat)
+
+    # 2. Копируем управляемые файлы (атомарно / с отложенным update.bat.new при запуске из update.bat)
     for fname in MANAGED_FILES:
         if fname in PROTECTED_DIRS:
             continue
         dst = target / fname
         src = bdir / fname
         if src.is_file():
-            shutil.copy2(src, dst)
+            if fname == "update.bat" and defer_bat:
+                shutil.copy2(src, target / "update.bat.new")
+            else:
+                tmp_dst = target / f".tmp_restore_{fname}_{os.getpid()}"
+                shutil.copy2(src, tmp_dst)
+                os.replace(tmp_dst, dst)
         elif dst.is_file():
+            if fname == "update.bat" and defer_bat:
+                continue
             dst.unlink(missing_ok=True)
 
+    # 3. Заменяем управляемые каталоги только после предварительной подготовки staging-копии
     for dname in MANAGED_DIRS:
         if dname in PROTECTED_DIRS:
             continue
         dst_dir = target / dname
         src_dir = bdir / dname
-        if dst_dir.exists():
-            shutil.rmtree(dst_dir)
         if src_dir.is_dir():
-            shutil.copytree(src_dir, dst_dir, ignore=_ignore_pycache)
+            tmp_stage = target / f".tmp_restore_{dname}_{os.getpid()}"
+            if tmp_stage.exists():
+                shutil.rmtree(tmp_stage, ignore_errors=True)
+            shutil.copytree(src_dir, tmp_stage, ignore=_ignore_pycache)
+            old_dir = target / f".tmp_old_{dname}_{os.getpid()}"
+            if old_dir.exists():
+                shutil.rmtree(old_dir, ignore_errors=True)
+            if dst_dir.exists():
+                os.replace(dst_dir, old_dir)
+            try:
+                os.replace(tmp_stage, dst_dir)
+            except BaseException:
+                if old_dir.exists() and not dst_dir.exists():
+                    os.replace(old_dir, dst_dir)
+                shutil.rmtree(tmp_stage, ignore_errors=True)
+                raise
+            finally:
+                if old_dir.exists():
+                    shutil.rmtree(old_dir, ignore_errors=True)
+        elif dst_dir.exists():
+            shutil.rmtree(dst_dir)
 
     restored_ver, _ = read_version_metadata(target)
     return restored_ver
 
 
-def _apply_managed_paths(source_root: Path, target_dir: Path) -> tuple[list[str], list[str]]:
-    """Копирует в target_dir строго белый список MANAGED_FILES и MANAGED_DIRS."""
+def check_target_not_locked(target_dir: Path) -> None:
+    """Проверяет, что управляемые файлы Diffracta доступны на запись и не заблокированы запущенной программой."""
+    target = Path(target_dir).resolve()
+    probe_paths: list[Path] = []
+    for rel in ("app.py", "core/version.py", "ui/styles.py", "scripts/apply_update.py"):
+        p = target / rel
+        if p.is_file():
+            probe_paths.append(p)
+    for p in probe_paths:
+        try:
+            with p.open("r+b"):
+                pass
+        except PermissionError as exc:
+            raise UpdateError(
+                f"Файл '{p.relative_to(target)}' заблокирован другим процессом. "
+                "Пожалуйста, закройте запущенное окно Diffracta / Streamlit и повторите обновление."
+            ) from exc
+        except OSError as exc:
+            raise UpdateError(
+                f"Нет доступа на запись к '{p.relative_to(target)}' ({exc}). "
+                "Закройте Diffracta / Streamlit и проверьте права доступа к папке установки."
+            ) from exc
+
+    # Дополнительная проверка на Windows: попытка переименовать каталог core в самого себя не пройдёт,
+    # если файл внутри удерживается открытым дескриптором с запретом переименования.
+    if os.name == "nt":
+        for dname in ("core", "ui"):
+            dpath = target / dname
+            if not dpath.is_dir():
+                continue
+            probe_dir = target / f".tmp_lockcheck_{dname}_{os.getpid()}"
+            try:
+                os.replace(dpath, probe_dir)
+                os.replace(probe_dir, dpath)
+            except PermissionError as exc:
+                if probe_dir.exists() and not dpath.exists():
+                    os.replace(probe_dir, dpath)
+                raise UpdateError(
+                    f"Каталог '{dname}/' занят запущенным процессом Diffracta / Streamlit. "
+                    "Закройте окно программы Diffracta перед запуском update.bat."
+                ) from exc
+            except OSError:
+                if probe_dir.exists() and not dpath.exists():
+                    os.replace(probe_dir, dpath)
+
+
+def _apply_managed_paths(
+    source_root: Path,
+    target_dir: Path,
+    defer_self_bat: Optional[bool] = None,
+) -> tuple[list[str], list[str]]:
+    """Копирует в target_dir строго белый список MANAGED_FILES и MANAGED_DIRS.
+
+    Если `defer_self_bat=True` (запуск из `update.bat` в Windows), новый `update.bat`
+    записывается в `update.bat.new` для безопасной финализации после выхода Python.
+    """
     src_root = Path(source_root)
-    target = Path(target_dir)
+    target = Path(target_dir).resolve()
+    defer_bat = _should_defer_update_bat(defer_self_bat)
     updated_files: list[str] = []
     updated_dirs: list[str] = []
 
@@ -386,8 +639,14 @@ def _apply_managed_paths(source_root: Path, target_dir: Path) -> tuple[list[str]
             continue
         src = src_root / fname
         if src.is_file():
-            shutil.copy2(src, target / fname)
-            updated_files.append(fname)
+            if fname == "update.bat" and defer_bat:
+                shutil.copy2(src, target / "update.bat.new")
+                updated_files.append("update.bat.new")
+            else:
+                tmp_dst = target / f".tmp_upd_{fname}_{os.getpid()}"
+                shutil.copy2(src, tmp_dst)
+                os.replace(tmp_dst, target / fname)
+                updated_files.append(fname)
 
     for dname in MANAGED_DIRS:
         if dname in PROTECTED_DIRS:
@@ -395,9 +654,25 @@ def _apply_managed_paths(source_root: Path, target_dir: Path) -> tuple[list[str]
         src_dir = src_root / dname
         if src_dir.is_dir():
             dst_dir = target / dname
+            tmp_stage = target / f".tmp_upd_{dname}_{os.getpid()}"
+            if tmp_stage.exists():
+                shutil.rmtree(tmp_stage, ignore_errors=True)
+            shutil.copytree(src_dir, tmp_stage, ignore=_ignore_pycache)
+            old_dir = target / f".tmp_old_{dname}_{os.getpid()}"
+            if old_dir.exists():
+                shutil.rmtree(old_dir, ignore_errors=True)
             if dst_dir.exists():
-                shutil.rmtree(dst_dir)
-            shutil.copytree(src_dir, dst_dir, ignore=_ignore_pycache)
+                os.replace(dst_dir, old_dir)
+            try:
+                os.replace(tmp_stage, dst_dir)
+            except BaseException:
+                if old_dir.exists() and not dst_dir.exists():
+                    os.replace(old_dir, dst_dir)
+                shutil.rmtree(tmp_stage, ignore_errors=True)
+                raise
+            finally:
+                if old_dir.exists():
+                    shutil.rmtree(old_dir, ignore_errors=True)
             updated_dirs.append(dname)
 
     return updated_files, updated_dirs
@@ -439,16 +714,63 @@ def run_self_check(target_dir: Path, python_exe: Path) -> tuple[bool, str]:
     return False, output
 
 
-def _download_file(url: str, dest_path: Path, user_agent: str, timeout: float = 30.0) -> Path:
+def _download_file(
+    url: str,
+    dest_path: Path,
+    user_agent: str,
+    timeout: float = 30.0,
+    max_bytes: int = MAX_CODE_ARCHIVE_BYTES,
+) -> Path:
+    """Безопасно скачивает файл с проверкой HTTPS + allowlist хостов GitHub (до и после редиректов) и лимита размера."""
+    if not is_allowed_github_url(url):
+        raise UpdateError(
+            f"Недопустимый URL загрузки (разрешён только HTTPS с официальных хостов GitHub): {url!r}"
+        )
+
     req = urllib.request.Request(
         url,
         headers={"User-Agent": user_agent},
         method="GET",
     )
+    dest = Path(dest_path)
     with urllib.request.urlopen(req, timeout=timeout) as resp:
-        with Path(dest_path).open("wb") as out_f:
-            shutil.copyfileobj(resp, out_f)
-    return dest_path
+        geturl_fn = getattr(resp, "geturl", None)
+        if callable(geturl_fn):
+            final_url = geturl_fn()
+            if isinstance(final_url, str) and final_url and not is_allowed_github_url(final_url):
+                raise UpdateError(
+                    f"Редирект при загрузке на неразрешённый адрес отклонён: {final_url!r}"
+                )
+
+        headers = getattr(resp, "headers", None)
+        if headers is not None:
+            cl_raw = headers.get("Content-Length") if hasattr(headers, "get") else None
+            if cl_raw is not None:
+                try:
+                    if int(cl_raw) > int(max_bytes):
+                        raise UpdateError(
+                            f"Размер удалённого файла ({int(cl_raw)} байт) превышает лимит {int(max_bytes)} байт."
+                        )
+                except ValueError:
+                    pass
+
+        total_written = 0
+        try:
+            with dest.open("wb") as out_f:
+                while True:
+                    chunk = resp.read(65536)
+                    if not chunk:
+                        break
+                    total_written += len(chunk)
+                    if total_written > int(max_bytes):
+                        raise UpdateError(
+                            f"Превышен максимальный размер загрузки ({int(max_bytes)} байт) для {url!r}."
+                        )
+                    out_f.write(chunk)
+        except BaseException:
+            dest.unlink(missing_ok=True)
+            raise
+    return dest
 
 
 def apply_update_from_archive(
@@ -459,10 +781,12 @@ def apply_update_from_archive(
     expected_archive_name: Optional[str] = None,
     require_checksum_entry: bool = False,
     portable_url: Optional[str] = None,
+    defer_self_bat: Optional[bool] = None,
 ) -> dict[str, Any]:
     """Выполняет полный безопасный цикл обновления из локального ZIP-архива.
 
-    Включает проверку SHA256, ENV_SCHEMA_VERSION, бэкап, замену MANAGED_PATHS,
+    Включает проверку SHA256, ENV_SCHEMA_VERSION, проверку блокировки файлов,
+    атомарный бэкап, замену MANAGED_PATHS (с отложенной заменой update.bat),
     self-check подпроцессом и автоматический откат при сбое.
     """
     archive = Path(archive_path)
@@ -481,6 +805,8 @@ def apply_update_from_archive(
             expected_name=expected_archive_name,
             require_entry=require_checksum_entry,
         )
+    elif require_checksum_entry:
+        raise UpdateError("Требуется обязательная проверка контрольной суммы SHA256SUMS.txt.")
 
     with tempfile.TemporaryDirectory(prefix="diffracta_upd_") as tmp_dir:
         extracted_root = _safe_extract_zip(archive, Path(tmp_dir))
@@ -494,17 +820,22 @@ def apply_update_from_archive(
                 f"скачайте полную портативную сборку: {portable_hint}"
             )
 
+        check_target_not_locked(target)
         backup_dir = create_backup(target, old_version=local_ver)
 
         try:
-            updated_files, updated_dirs = _apply_managed_paths(extracted_root, target)
+            updated_files, updated_dirs = _apply_managed_paths(
+                extracted_root,
+                target,
+                defer_self_bat=defer_self_bat,
+            )
         except Exception as exc:
-            restore_backup(target, backup_dir)
+            restore_backup(target, backup_dir, defer_self_bat=defer_self_bat)
             raise UpdateError(f"Ошибка копирования файлов обновления (выполнен откат): {exc}") from exc
 
         ok, err_log = run_self_check(target, python_exe=python_exe)
         if not ok:
-            restored_ver = restore_backup(target, backup_dir)
+            restored_ver = restore_backup(target, backup_dir, defer_self_bat=defer_self_bat)
             raise UpdateError(
                 f"Проверка импорта (self-check) после обновления не пройдена — "
                 f"выполнен автоматический откат к v{restored_ver}.\nДетали:\n{err_log}"
@@ -626,7 +957,15 @@ def main(argv: Optional[list[str]] = None) -> int:
             return 0
 
         if not info.code_asset_url:
-            raise UpdateError("В релизе на GitHub не найдена ссылка на архив кода.")
+            raise UpdateError(
+                "В релизе на GitHub отсутствует официальный архив кода (*AppCode*.zip) — "
+                "автоматическое обновление отменено."
+            )
+        if not info.checksums_url:
+            raise UpdateError(
+                "В релизе на GitHub отсутствует файл контрольных сумм SHA256SUMS.txt — "
+                "сетевое обновление без верификации SHA-256 запрещено."
+            )
 
         if not args.yes:
             ans = input(
@@ -643,12 +982,20 @@ def main(argv: Optional[list[str]] = None) -> int:
             asset_name = Path(info.code_asset_url.split("?", 1)[0]).name or f"Diffracta-v{info.latest_version}-AppCode.zip"
             if not asset_name.lower().endswith(".zip"):
                 asset_name += ".zip"
-            archive_file = _download_file(info.code_asset_url, dl_root / asset_name, user_agent=ua)
+            archive_file = _download_file(
+                info.code_asset_url,
+                dl_root / asset_name,
+                user_agent=ua,
+                max_bytes=MAX_CODE_ARCHIVE_BYTES,
+            )
 
-            csum_text: Optional[str] = None
-            if info.checksums_url:
-                csum_file = _download_file(info.checksums_url, dl_root / "SHA256SUMS.txt", user_agent=ua)
-                csum_text = csum_file.read_text(encoding="utf-8", errors="replace")
+            csum_file = _download_file(
+                info.checksums_url,
+                dl_root / "SHA256SUMS.txt",
+                user_agent=ua,
+                max_bytes=MAX_CHECKSUMS_BYTES,
+            )
+            csum_text = csum_file.read_text(encoding="utf-8", errors="replace")
 
             res = apply_update_from_archive(
                 archive_path=archive_file,
@@ -656,7 +1003,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                 python_exe=python_exe,
                 checksums_text=csum_text,
                 expected_archive_name=asset_name,
-                require_checksum_entry=False,
+                require_checksum_entry=True,
                 portable_url=info.portable_asset_url or info.release_url,
             )
 

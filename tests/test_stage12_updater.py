@@ -143,7 +143,7 @@ def _check_github_api_mocked() -> None:
     assert res_upd.checksums_url and res_upd.checksums_url.endswith("SHA256SUMS.txt")
     assert "Улучшена скорость" in res_upd.release_notes
 
-    # Fallback на zipball_url, если в релизе нет отдельного AppCode.zip
+    # Без официального AppCode.zip fallback на zipball_url отключён (P0-08)
     no_assets_payload = dict(release_payload, assets=[])
     with patch.object(
         urllib.request,
@@ -152,7 +152,7 @@ def _check_github_api_mocked() -> None:
     ):
         res_fb = check_for_updates(repo="example/diffracta", current_version="1.0.0")
     assert res_fb.status == "update_available"
-    assert res_fb.code_asset_url == release_payload["zipball_url"]
+    assert res_fb.code_asset_url is None
 
     # 2.3 up_to_date при равной версии
     same_payload = dict(release_payload, tag_name="v1.0.0")

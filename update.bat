@@ -77,9 +77,16 @@ echo   (Папки env\, workspace\ и data\ не затрагиваются)
 echo ============================================================================
 echo.
 
+set "DIFFRACTA_RUNNING_IN_UPDATE_BAT=1"
 "%ENV_DIR%\python.exe" "%APP_DIR%scripts\apply_update.py" %*
 set "EXIT_CODE=%ERRORLEVEL%"
 
 echo.
+if exist "%APP_DIR%update.bat.new" (
+    move /y "%APP_DIR%update.bat.new" "%APP_DIR%update.bat" >nul 2>&1
+    echo [Diffracta] Сценарий update.bat обновлён.
+    if "%~1"=="" pause
+    exit /b %EXIT_CODE%
+)
 if "%~1"=="" pause
 exit /b %EXIT_CODE%

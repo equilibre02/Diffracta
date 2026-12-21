@@ -212,6 +212,9 @@ def build_diffraction_figure(
     y_bkg_raw = np.asarray(result.y_bkg, dtype=np.float64)
     y_diff = np.asarray(result.y_diff, dtype=np.float64)
 
+    if tth.size == 0:
+        raise ValueError("Пустой массив данных 2theta — невозможно построить график уточнения.")
+
     y_obs = _transform_intensity(y_obs_raw, scale_key)
     y_calc = _transform_intensity(y_calc_raw, scale_key)
     y_bkg = _transform_intensity(y_bkg_raw, scale_key)
@@ -443,6 +446,8 @@ def build_raw_diffraction_figure(
 
     tth = np.asarray(data.two_theta, dtype=np.float64)
     y_raw = np.asarray(data.intensity, dtype=np.float64)
+    if tth.size == 0:
+        raise ValueError("Пустой массив данных 2theta — невозможно построить график сырой дифрактограммы.")
     y_vals = _transform_intensity(y_raw, scale_key)
     phase_items = list(phase_reflections.items()) if phase_reflections else []
 

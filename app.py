@@ -33,7 +33,7 @@ st.set_page_config(
 
 from core.gsas_engine import RefinementResult, RietveldSession
 from core.phase_analysis import ExperimentalPeak, detect_experimental_peaks
-from core.updater import UpdateCheckResult, check_for_updates, resolve_github_repo
+from core.updater import UpdateCheckResult, check_for_updates, is_allowed_github_url, resolve_github_repo
 from ui.components import (
     render_atoms_editor,
     render_diagnostics_panel,
@@ -138,7 +138,7 @@ def main() -> None:
                             f'<div class="rp-release-notes">{notes_html}</div>',
                             unsafe_allow_html=True,
                         )
-                    if update_info.release_url:
+                    if update_info.release_url and is_allowed_github_url(update_info.release_url):
                         st.link_button(
                             "Открыть релиз на GitHub",
                             url=update_info.release_url,
@@ -186,9 +186,17 @@ def main() -> None:
             with st.expander("Подробный лог GSAS-II"):
                 st.code(err_log, language="text")
 
+    is_stale: bool = bool(st.session_state.get("rp_result_stale", False))
+    if is_stale and cur_res is not None:
+        st.warning(
+            f"Параметры модели были изменены после шага #{cur_res.step_id}. "
+            "Отображаемые график и метрики относятся к предыдущему расчёту (устарели); "
+            "экспорт заблокирован до повторного запуска уточнения («▸ Запустить уточнение»)."
+        )
+
     # Ряд 4 KPI-карточек (shadcn Dashboard)
     st.markdown("<div style='height: 0.65rem;'></div>", unsafe_allow_html=True)
-    phase_names = sess.get_phase_names(active_only=True) if sess.gpx is not None else []
+    phase_names = sess.get_phase_names(active_only=True) if (sess.gpx is not None and sess.hist is not None) else []
     render_kpi_row(
         current=cur_res,
         previous=prev_res,
@@ -201,7 +209,7 @@ def main() -> None:
     # Главный интерактивный график Plotly в карточке Total Visitors style
     st.markdown("<div style='height: 0.75rem;'></div>", unsafe_allow_html=True)
     with st.container(key="rp_plot_card"):
-        if sess.diffraction_data is None:
+        if sess.diffraction_data is None or sess.gpx is None or sess.hist is None:
             st.markdown(
                 f"""
                 <div class="rp-onboard">
@@ -299,11 +307,12 @@ def main() -> None:
                 st.session_state["rp_peaks_cache"] = {"key": peaks_cache_key, "peaks": exp_peaks}
 
             c_title, c_seg, c_bkg, c_unidx = st.columns([0.42, 0.30, 0.10, 0.18], vertical_alignment="center")
+            stale_suffix = " · ⚠ устаревший расчёт" if (is_stale and cur_res is not None) else ""
             with c_title:
                 st.markdown(
                     f"""
                     <div class="rp-card-title">Дифрактограмма и разностная кривая</div>
-                    <div class="rp-card-subtitle">Диапазон 2θ: {cur_limits[0]:.2f}° – {cur_limits[1]:.2f}° · {sess.diffraction_data.num_points} точек</div>
+                    <div class="rp-card-subtitle">Диапазон 2θ: {cur_limits[0]:.2f}° – {cur_limits[1]:.2f}° · {sess.diffraction_data.num_points} точек{stale_suffix}</div>
                     """,
                     unsafe_allow_html=True,
                 )
@@ -358,7 +367,7 @@ def main() -> None:
     n_issues = len(issues)
     n_phases = len(phase_names)
     n_hist = len(sess.get_history()) if sess.gpx is not None else 0
-    if sess.diffraction_data is None:
+    if sess.diffraction_data is None or sess.gpx is None or sess.hist is None:
         exp_peaks = []
     n_unidx = sum(1 for p in exp_peaks if p.unindexed)
 

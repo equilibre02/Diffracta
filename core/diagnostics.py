@@ -18,7 +18,7 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Iterable, Optional
 
-from core.gsas_engine import EIGHT_PI_SQ, AtomInfo, RefinementResult
+from core.gsas_engine import EIGHT_PI_SQ, AtomInfo, RefinementResult, is_p1_large_atom_model
 from core.phase_analysis import analyze_reflection_texture
 
 # Легкие элементы, координаты которых опасно свободно уточнять на лабораторном Cu/Mo/Co XRD
@@ -687,6 +687,61 @@ class RietveldCritic:
                     ),
                 )
             )
+
+        # 5.2 Проверка доступности QPA в режиме Ритвельда (без фабрикации массовых долей)
+        any_active_lebail = current.mode == "lebail" or any(ph.lebail for ph in active_phases)
+        if not any_active_lebail:
+            qpa_err_msg = getattr(current, "qpa_error", None)
+            if qpa_err_msg:
+                issues.append(
+                    DiagnosticIssue(
+                        severity=DiagnosticSeverity.ERROR,
+                        code="QPA_UNAVAILABLE",
+                        title="Невозможно рассчитать массовые доли фаз (QPA)",
+                        explanation=str(qpa_err_msg),
+                        recommendation=(
+                            "Проверьте положительность фазовых масштабов (HAP Scale), наличие "
+                            "корректной химической формулы/массы ячейки в .cif и сходимость ковариационной матрицы."
+                        ),
+                    )
+                )
+            elif len(active_phases) >= 2 and any(ph.weight_fraction_pct is None for ph in active_phases):
+                issues.append(
+                    DiagnosticIssue(
+                        severity=DiagnosticSeverity.WARNING,
+                        code="QPA_UNAVAILABLE",
+                        title="Массовые доли фаз (QPA) не определены",
+                        explanation=(
+                            "Для многофазной модели в режиме Ритвельда не удалось получить валидные "
+                            "массовые доли из GSAS-II (значения оставлены пустыми вместо подстановки)."
+                        ),
+                        recommendation=(
+                            "Выполните шаг уточнения с положительными масштабами фаз (HAP Scale) "
+                            "и проверьте ковариационную матрицу."
+                        ),
+                    )
+                )
+
+        # 5.3 Мягкое предупреждение для низкосимметричных моделей P 1 с > 50 атомами (RASPA / Materials Studio)
+        for ph in active_phases:
+            if is_p1_large_atom_model(ph.space_group, len(ph.atoms)):
+                issues.append(
+                    DiagnosticIssue(
+                        severity=DiagnosticSeverity.WARNING,
+                        code="P1_LARGE_ATOM_MODEL",
+                        title=f"Модель в группе P 1 с {len(ph.atoms)} атомами ({ph.name})",
+                        explanation=(
+                            f"Фаза «{ph.name}» задана в триклинной группе без симметрии ({ph.space_group or 'P 1'}) "
+                            f"и содержит {len(ph.atoms)} независимых атомных позиций — это типично для расчётных CIF "
+                            "(RASPA, Materials Studio) и создаёт избыточное число параметров при уточнении Ритвельда."
+                        ),
+                        recommendation=(
+                            "Используйте экспериментальный CIF с истинной пространственной группой "
+                            "(например, симметризованный через FINDSYM / PLATON), либо не включайте уточнение "
+                            "атомных координат XYZ и при необходимости используйте режим Le Bail."
+                        ),
+                    )
+                )
 
         # 6. Универсальная структурная подсказка: высокий R_wp / GOF при корректных положениях и профиле
         rwp = current.metrics.rwp

@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import io
 import json
 import math
@@ -18,6 +19,7 @@ import os
 import re
 import shutil
 import sys
+import tempfile
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -242,6 +244,7 @@ class FitMetrics:
     n_vars: int = 0
     converged: bool = False
     max_shift_esd: Optional[float] = None
+    cumulative_shift_esd: Optional[float] = None
 
 
 @dataclass
@@ -284,11 +287,40 @@ class RefinementResult:
     transparency: ParamValue = field(default_factory=lambda: ParamValue(0.0, None, False))
     instrument_profile_flags: dict[str, bool] = field(default_factory=dict)
     damping: float = 0.0
+    qpa_error: Optional[str] = None
+
+
+_CYRILLIC_TRANSLIT: dict[str, str] = {
+    "а": "a", "б": "b", "в": "v", "г": "g", "д": "d", "е": "e", "ё": "yo",
+    "ж": "zh", "з": "z", "и": "i", "й": "y", "к": "k", "л": "l", "м": "m",
+    "н": "n", "о": "o", "п": "p", "р": "r", "с": "s", "т": "t", "у": "u",
+    "ф": "f", "х": "kh", "ц": "ts", "ч": "ch", "ш": "sh", "щ": "shch",
+    "ъ": "", "ы": "y", "ь": "", "э": "e", "ю": "yu", "я": "ya",
+    "А": "A", "Б": "B", "В": "V", "Г": "G", "Д": "D", "Е": "E", "Ё": "Yo",
+    "Ж": "Zh", "З": "Z", "И": "I", "Й": "Y", "К": "K", "Л": "L", "М": "M",
+    "Н": "N", "О": "O", "П": "P", "Р": "R", "С": "S", "Т": "T", "У": "U",
+    "Ф": "F", "Х": "Kh", "Ц": "Ts", "Ч": "Ch", "Ш": "Sh", "Щ": "Shch",
+    "Ъ": "", "Ы": "Y", "Ь": "", "Э": "E", "Ю": "Yu", "Я": "Ya",
+}
 
 
 def _sanitize_session_name(name: str) -> str:
-    safe = re.sub(r"[^A-Za-z0-9._-]+", "_", name.strip()).strip("_")
-    return safe or "session"
+    raw = str(name).strip()
+    if not raw:
+        return "session"
+    if re.fullmatch(r"[A-Za-z0-9_-]+", raw):
+        return raw
+    translit = "".join(_CYRILLIC_TRANSLIT.get(ch, ch) for ch in raw)
+    slug = re.sub(r"[^A-Za-z0-9_-]+", "_", translit).strip("_")
+    slug = re.sub(r"_+", "_", slug)[:48].strip("_") or "session"
+    digest = hashlib.sha1(raw.encode("utf-8")).hexdigest()[:6]
+    return f"{slug}_{digest}"
+
+
+def is_p1_large_atom_model(space_group: str, n_atoms: int, threshold: int = 50) -> bool:
+    """Возвращает True для моделей в группе P 1 с > threshold атомных позиций."""
+    sg_norm = re.sub(r"\s+", "", str(space_group or "")).upper()
+    return sg_norm == "P1" and int(n_atoms) > int(threshold)
 
 
 def _compute_ueq(u_aniso: list[float], cell: dict[str, float]) -> float:
@@ -425,6 +457,7 @@ class RietveldSession:
     def _restore_from_backup_file(self, backup_path: Path) -> None:
         """Восстанавливает project.gpx из указанного непустого бэкапа."""
         shutil.copy2(backup_path, self.gpx_path)
+        self._invalidate_gsas_gpx_index()
         self.gpx = self._g2sc.G2Project(gpxfile=str(self.gpx_path))
         hists = self.gpx.histograms()
         if not hists:
@@ -483,6 +516,17 @@ class RietveldSession:
             if self.gpx_path.exists() and self.gpx_path.stat().st_size > 0:
                 shutil.copy2(self.gpx_path, backup_path)
 
+    @staticmethod
+    def _invalidate_gsas_gpx_index() -> None:
+        """Сбрасывает глобальный кэш GSASIIstrIO.gpxSize, исключая коллизии индекса при равном размере .gpx."""
+        try:
+            from GSASII import GSASIIstrIO as G2stIO
+
+            G2stIO.gpxSize = -1
+            G2stIO.gpxIndex = {}
+        except Exception:
+            pass
+
     def _safe_save_gpx(self) -> None:
         """Атомарно сохраняет project.gpx (через временный файл + os.replace)."""
         self._ensure_project_healthy()
@@ -496,6 +540,7 @@ class RietveldSession:
             os.replace(tmp_path, self.gpx_path)
         else:
             self.gpx.save()
+        self._invalidate_gsas_gpx_index()
 
     def save_state(self) -> None:
         """Публичный метод атомарного сохранения текущего состояния проекта .gpx на диск."""
@@ -526,7 +571,13 @@ class RietveldSession:
             return
 
         new_rad_lines: list[str] = []
-        if radiation.lambda2 is not None and radiation.lambda2 > 0:
+        is_mono = bool(
+            radiation.monochromatic
+            or radiation.lambda2 is None
+            or float(radiation.lambda2) <= 0.0
+            or abs(float(radiation.lambda2) - float(radiation.lambda1)) < 1e-6
+        )
+        if not is_mono:
             ratio_val = radiation.ratio if radiation.ratio is not None else 0.5
             new_rad_lines.extend(
                 [
@@ -553,6 +604,25 @@ class RietveldSession:
 
         instprm_file.write_text("\n".join(out_lines) + "\n", encoding="ascii")
 
+    @staticmethod
+    def _read_radiation_from_hist(hist_obj: Any) -> dict[str, Optional[float]]:
+        """Считывает фактические параметры излучения из InstrumentParameters гистограммы."""
+        inst = hist_obj.InstrumentParameters
+        lam1_entry = inst.get("Lam1") or inst.get("Lam")
+        lam2_entry = inst.get("Lam2")
+        ratio_entry = inst.get("I(L2)/I(L1)")
+        lam1 = float(lam1_entry[1]) if lam1_entry is not None else None
+        lam2 = float(lam2_entry[1]) if lam2_entry is not None else None
+        ratio = float(ratio_entry[1]) if ratio_entry is not None else None
+        if lam1 is not None and (lam2 is None or lam2 <= 0.0 or abs(lam2 - lam1) < 1e-6):
+            lam2 = None
+            ratio = None
+        return {
+            "lambda1": lam1,
+            "lambda2": lam2,
+            "ratio": ratio,
+        }
+
     def load_data(
         self,
         data_path: Path,
@@ -562,103 +632,163 @@ class RietveldSession:
         radiation_override: Optional[RadiationMetadata] = None,
         use_default_irf: bool = True,
     ) -> DiffractionData:
-        """Загружает экспериментальную дифрактограмму и приборный профиль в новый проект .gpx."""
+        """Атомарно загружает экспериментальную дифрактограмму и приборный профиль в проект .gpx.
+
+        Парсинг дифрактограммы, .irf и инициализация гистограммы GSAS-II выполняются во временной
+        staging-папке: при любой ошибке существующий проект и состояние сессии остаются нетронутыми.
+        """
         data_file = Path(data_path)
-        self.diffraction_data = load_and_convert_diffraction_data(
-            data_file,
-            workspace_dir=self.session_dir,
-        )
-        assert self.diffraction_data.converted_path is not None
-
-        if radiation_override is not None and radiation_override.lambda1 is not None:
-            effective_rad = RadiationMetadata(
-                lambda1=float(radiation_override.lambda1),
-                lambda2=(
-                    float(radiation_override.lambda2)
-                    if radiation_override.lambda2 is not None and radiation_override.lambda2 > 0
-                    else None
-                ),
-                lambdam=radiation_override.lambdam,
-                ratio=(
-                    float(radiation_override.ratio)
-                    if radiation_override.ratio is not None
-                    else (0.5 if (radiation_override.lambda2 is not None and radiation_override.lambda2 > 0) else None)
-                ),
+        stage_dir = Path(tempfile.mkdtemp(prefix="diffracta_stage_load_"))
+        try:
+            new_data = load_and_convert_diffraction_data(
+                data_file,
+                workspace_dir=stage_dir,
             )
-            self.diffraction_data.radiation = effective_rad
-        else:
-            effective_rad = self.diffraction_data.radiation
+            assert new_data.converted_path is not None
 
-        if instprm_path is not None:
-            src_inst = Path(instprm_path)
-            if not src_inst.exists():
-                raise FileNotFoundError(f"Файл .instprm не найден: {src_inst}")
-            dst_inst = self.session_dir / src_inst.name
-            shutil.copy2(src_inst, dst_inst)
             if radiation_override is not None and radiation_override.lambda1 is not None:
-                self._apply_radiation_override_to_instprm(dst_inst, effective_rad)
-            self.instprm_path = dst_inst
-            self.inst_conversion = None
-        elif irf_path is not None:
-            self.inst_conversion = convert_irf_to_instprm(
-                irf_path=Path(irf_path),
-                workspace_dir=self.session_dir,
-                radiation_override=effective_rad,
-            )
-            self.instprm_path = self.inst_conversion.output_path
-        else:
-            default_prm = create_default_instprm(
-                workspace_dir=self.session_dir,
-                instruments_dir=DEFAULT_INSTRUMENTS_DIR,
-                radiation_override=effective_rad,
-                use_instruments_dir=use_default_irf,
-            )
-            self.instprm_path = default_prm.output_path
-            self.inst_conversion = None
-
-        # Создаем чистый проект .gpx
-        if self.gpx_path.exists():
-            self.gpx_path.unlink()
-        for old_bak in self.history_dir.glob("*.gpx"):
-            old_bak.unlink()
-        if self.history_meta_path.exists():
-            self.history_meta_path.unlink()
-
-        self.gpx = self._g2sc.G2Project(newgpx=str(self.gpx_path))
-        self.hist = self.gpx.add_powder_histogram(
-            datafile=str(self.diffraction_data.converted_path),
-            iparams=str(self.instprm_path),
-        )
-        if not self.diffraction_data.radiation.has_wavelengths:
-            rad_info = self.get_radiation_info()
-            if rad_info.get("lambda1") is not None:
-                self.diffraction_data.radiation = RadiationMetadata(
-                    lambda1=rad_info.get("lambda1"),
-                    lambda2=rad_info.get("lambda2"),
-                    ratio=rad_info.get("ratio"),
+                is_mono_ovr = bool(
+                    radiation_override.monochromatic
+                    or radiation_override.lambda2 is None
+                    or float(radiation_override.lambda2) <= 0.0
+                    or abs(float(radiation_override.lambda2) - float(radiation_override.lambda1)) < 1e-6
                 )
-        self.set_max_cycles(int(max_cycles))
-        self._get_controls_data()["DiffractaGeometry"] = "parallel_beam"
-        self.set_damping(0.0)
+                effective_rad = RadiationMetadata(
+                    lambda1=float(radiation_override.lambda1),
+                    lambda2=None if is_mono_ovr else float(radiation_override.lambda2),
+                    lambdam=radiation_override.lambdam,
+                    ratio=(
+                        None
+                        if is_mono_ovr
+                        else (
+                            float(radiation_override.ratio)
+                            if radiation_override.ratio is not None
+                            else 0.5
+                        )
+                    ),
+                    monochromatic=is_mono_ovr,
+                )
+                new_data.radiation = effective_rad
+            else:
+                effective_rad = new_data.radiation
 
-        # По умолчанию для ДРОН-8Т (зеркало Гёбеля): Sample displacement и Transparency выключены
-        self.set_sample_displacement(False)
-        self.set_transparency(False)
-        self.set_zero_shift(False)
-        self.set_background(n_coeffs=6, refine=True, bkg_type="chebyschev-1")
-        # Физически осмысленная начальная оценка уровня фона (10-й процентиль Yobs вместо 1.0)
-        baseline = float(np.percentile(self.diffraction_data.intensity, 10))
-        if np.isfinite(baseline) and baseline > 0.0:
-            self.hist.Background[0][3] = baseline
+            new_inst_conversion: Optional[IRFConversionResult] = None
+            if instprm_path is not None:
+                src_inst = Path(instprm_path)
+                if not src_inst.exists():
+                    raise FileNotFoundError(f"Файл .instprm не найден: {src_inst}")
+                staged_inst = stage_dir / src_inst.name
+                shutil.copy2(src_inst, staged_inst)
+                if radiation_override is not None and radiation_override.lambda1 is not None:
+                    self._apply_radiation_override_to_instprm(staged_inst, effective_rad)
+            elif irf_path is not None:
+                new_inst_conversion = convert_irf_to_instprm(
+                    irf_path=Path(irf_path),
+                    workspace_dir=stage_dir,
+                    radiation_override=effective_rad,
+                )
+                staged_inst = new_inst_conversion.output_path
+            else:
+                default_prm = create_default_instprm(
+                    workspace_dir=stage_dir,
+                    instruments_dir=DEFAULT_INSTRUMENTS_DIR,
+                    radiation_override=effective_rad,
+                    use_instruments_dir=use_default_irf,
+                )
+                assert default_prm.output_path is not None
+                staged_inst = default_prm.output_path
 
-        self._safe_save_gpx()
-        self._mode = "rietveld"
-        self._refine_scale = True
-        self._step_counter = 0
-        self._history = []
-        self._record_checkpoint(description="Инициализация проекта (исходные данные)")
+            staged_gpx_path = stage_dir / "project.gpx"
+            new_gpx = self._g2sc.G2Project(newgpx=str(staged_gpx_path))
+            new_hist = new_gpx.add_powder_histogram(
+                datafile=str(new_data.converted_path),
+                iparams=str(staged_inst),
+            )
 
-        return self.diffraction_data
+            # Синхронизируем метаданные излучения с тем, что реально загрузил GSAS-II
+            actual_rad = self._read_radiation_from_hist(new_hist)
+            if actual_rad.get("lambda1") is not None:
+                new_data.radiation = RadiationMetadata(
+                    lambda1=actual_rad.get("lambda1"),
+                    lambda2=actual_rad.get("lambda2"),
+                    lambdam=new_data.radiation.lambdam,
+                    ratio=actual_rad.get("ratio"),
+                    monochromatic=(actual_rad.get("lambda2") is None),
+                )
+
+            if int(max_cycles) < 1:
+                raise ValueError("Число циклов уточнения должно быть >= 1.")
+            ctrl = new_gpx.data.setdefault("Controls", {}).setdefault("data", {})
+            ctrl["max cyc"] = int(max_cycles)
+            ctrl["DiffractaGeometry"] = "parallel_beam"
+            ctrl["damping"] = 0.0
+            ctrl["shift factor"] = 1.0
+            ctrl["Marquardt"] = -3.0
+
+            # По умолчанию для ДРОН-8Т (зеркало Гёбеля): Sample displacement и Transparency выключены
+            for dk in ("Shift", "DisplaceX"):
+                if dk in new_hist.SampleParameters:
+                    new_hist.SampleParameters[dk][1] = False
+            if "Transparency" in new_hist.SampleParameters:
+                new_hist.SampleParameters["Transparency"][1] = False
+            if "Zero" in new_hist.InstrumentParameters:
+                new_hist.InstrumentParameters["Zero"][2] = False
+            new_hist.set_refinements(
+                {
+                    "Background": {
+                        "type": "chebyschev-1",
+                        "no. coeffs": 6,
+                        "refine": True,
+                    }
+                }
+            )
+            baseline = float(np.percentile(new_data.intensity, 10))
+            if np.isfinite(baseline) and baseline > 0.0:
+                new_hist.Background[0][3] = baseline
+
+            # Все проверки и инициализация GSAS-II прошли — атомарно фиксируем файлы и состояние сессии
+            self.session_dir.mkdir(parents=True, exist_ok=True)
+            self.history_dir.mkdir(parents=True, exist_ok=True)
+
+            final_xye_path = self.session_dir / new_data.converted_path.name
+            shutil.copy2(new_data.converted_path, final_xye_path)
+            new_data.converted_path = final_xye_path
+
+            final_inst_path = self.session_dir / staged_inst.name
+            shutil.copy2(staged_inst, final_inst_path)
+            if new_inst_conversion is not None:
+                new_inst_conversion.output_path = final_inst_path
+                new_inst_conversion.instprm.output_path = final_inst_path
+
+            ctrl["LastSavedAs"] = str(self.gpx_path.resolve())
+            new_gpx.filename = str(self.gpx_path.resolve())
+            tmp_gpx_path = self.session_dir / "project.tmp.gpx"
+            self._g2sc.SaveDictToProjFile(new_gpx.data, new_gpx.names, str(tmp_gpx_path))
+            if not (tmp_gpx_path.exists() and tmp_gpx_path.stat().st_size > 0):
+                raise EngineError("Не удалось сохранить инициализированный файл проекта project.gpx.")
+            os.replace(tmp_gpx_path, self.gpx_path)
+            self._invalidate_gsas_gpx_index()
+
+            for old_bak in self.history_dir.glob("*.gpx"):
+                old_bak.unlink(missing_ok=True)
+            if self.history_meta_path.exists():
+                self.history_meta_path.unlink(missing_ok=True)
+
+            self.diffraction_data = new_data
+            self.instprm_path = final_inst_path
+            self.inst_conversion = new_inst_conversion
+            self.gpx = new_gpx
+            self.hist = new_hist
+            self._damping = 0.0
+            self._mode = "rietveld"
+            self._refine_scale = True
+            self._step_counter = 0
+            self._history = []
+            self._record_checkpoint(description="Инициализация проекта (исходные данные)")
+
+            return self.diffraction_data
+        finally:
+            shutil.rmtree(stage_dir, ignore_errors=True)
 
     def _reconstruct_diffraction_data_from_hist(
         self,
@@ -680,6 +810,7 @@ class RietveldSession:
             lambda2=rad_info.get("lambda2"),
             lambdam=None,
             ratio=rad_info.get("ratio"),
+            monochromatic=(rad_info.get("lambda1") is not None and rad_info.get("lambda2") is None),
         )
         raw_hist_name = str(getattr(self.hist, "name", "") or "PWDR spectrum")
         clean_name = re.sub(r"^PWDR\s+", "", raw_hist_name).strip()
@@ -703,11 +834,67 @@ class RietveldSession:
         gpx_path: Path,
         copy_into_session: bool = True,
     ) -> Optional[RefinementResult]:
-        """Загружает существующий проект GSAS-II .gpx с диска и восстанавливает состояние сессии."""
+        """Атомарно загружает существующий проект GSAS-II .gpx с диска и восстанавливает состояние сессии.
+
+        Валидация файла выполняется во временной staging-папке ДО перезаписи project.gpx и history/*.gpx.
+        При ошибке чтения существующая сессия на диске и в памяти остаётся нетронутой.
+        """
         src = Path(gpx_path)
         if not src.exists() or src.stat().st_size == 0:
             raise FileNotFoundError(f"Файл проекта .gpx не найден или пуст: {src}")
 
+        # 1. Staging-валидация нового .gpx до любых деструктивных действий
+        stage_dir = Path(tempfile.mkdtemp(prefix="diffracta_stage_gpx_"))
+        try:
+            staged_gpx = stage_dir / "project.gpx"
+            shutil.copy2(src, staged_gpx)
+            # Быстрая структурная проверка pickle-потока GPX до вызова GSAS-II IndexGPX
+            # (защищает от зависания GSASIIstrIO.IndexGPX на повреждённых файлах)
+            from GSASII import GSASIIfiles as G2fil
+
+            found_blocks = 0
+            has_pwdr = False
+            with staged_gpx.open("rb") as fp:
+                while True:
+                    pos_before = fp.tell()
+                    try:
+                        block = G2fil.GPXpickleLoad(fp)
+                    except EOFError:
+                        break
+                    except Exception as exc:
+                        raise EngineError(
+                            f"Файл {src.name} повреждён или не является корректным проектом GSAS-II (.gpx): {exc}"
+                        ) from exc
+                    if fp.tell() <= pos_before:
+                        raise EngineError(f"Повреждённая структура потока в файле {src.name}.")
+                    if not isinstance(block, list) or not block or not isinstance(block[0], list) or not block[0]:
+                        raise EngineError(f"Некорректный формат блока #{found_blocks + 1} в файле {src.name}.")
+                    top_key = str(block[0][0])
+                    if top_key.startswith("PWDR"):
+                        has_pwdr = True
+                    found_blocks += 1
+                    if found_blocks > 5000:
+                        raise EngineError(f"Слишком много блоков в файле {src.name}.")
+            if found_blocks == 0 or not has_pwdr:
+                raise EngineError(
+                    f"В файле проекта {src.name} отсутствуют корректные порошковые гистограммы GSAS-II."
+                )
+
+            self._invalidate_gsas_gpx_index()
+            staged_proj = self._g2sc.G2Project(gpxfile=str(staged_gpx))
+            staged_hists = staged_proj.histograms()
+            if not staged_hists:
+                raise EngineError(f"В файле проекта {src.name} отсутствуют порошковые гистограммы.")
+            staged_hist = staged_hists[0]
+            x_probe = np.asarray(np.ma.getdata(staged_hist.getdata("X")), dtype=np.float64)
+            y_probe = np.asarray(np.ma.getdata(staged_hist.getdata("Yobs")), dtype=np.float64)
+            if x_probe.size == 0 or y_probe.size == 0 or x_probe.size != y_probe.size:
+                raise EngineError(f"Порошковая гистограмма в {src.name} пуста или повреждена.")
+        finally:
+            self._invalidate_gsas_gpx_index()
+            shutil.rmtree(stage_dir, ignore_errors=True)
+
+        # 2. Файл валиден — коммитим в рабочую папку сессии
         self.session_dir.mkdir(parents=True, exist_ok=True)
         self.history_dir.mkdir(parents=True, exist_ok=True)
         self.history_meta_path = self.history_dir / "history_meta.json"
@@ -716,14 +903,17 @@ class RietveldSession:
         dst_resolved = self.gpx_path.resolve()
         if src_resolved != dst_resolved:
             if copy_into_session:
+                tmp_dst = self.session_dir / "project.tmp.gpx"
+                shutil.copy2(src, tmp_dst)
+                os.replace(tmp_dst, self.gpx_path)
                 for old_bak in self.history_dir.glob("*.gpx"):
                     old_bak.unlink(missing_ok=True)
                 if self.history_meta_path.exists():
                     self.history_meta_path.unlink(missing_ok=True)
-                shutil.copy2(src, self.gpx_path)
             else:
                 self.gpx_path = src
 
+        self._invalidate_gsas_gpx_index()
         self.gpx = self._g2sc.G2Project(gpxfile=str(self.gpx_path))
         hists = self.gpx.histograms()
         if not hists:
@@ -885,15 +1075,23 @@ class RietveldSession:
     def get_radiation_info(self) -> dict[str, Optional[float]]:
         """Возвращает параметры рентгеновского излучения текущей гистограммы."""
         self._require_project()
-        inst = self.hist.InstrumentParameters
-        lam1_entry = inst.get("Lam1") or inst.get("Lam")
-        lam2_entry = inst.get("Lam2")
-        ratio_entry = inst.get("I(L2)/I(L1)")
-        return {
-            "lambda1": float(lam1_entry[1]) if lam1_entry is not None else None,
-            "lambda2": float(lam2_entry[1]) if lam2_entry is not None else None,
-            "ratio": float(ratio_entry[1]) if ratio_entry is not None else None,
-        }
+        return self._read_radiation_from_hist(self.hist)
+
+    def get_phase_warnings(self, phase_name: str) -> list[str]:
+        """Возвращает мягкие неблокирующие предупреждения для загруженной фазы (например, P 1 с >50 атомами)."""
+        phase = self._get_phase(phase_name)
+        sg_data = phase.data.get("General", {}).get("SGData", {})
+        sp_grp = str(sg_data.get("SpGrp", ""))
+        n_atoms = len(phase.atoms())
+        warnings_out: list[str] = []
+        if is_p1_large_atom_model(sp_grp, n_atoms):
+            warnings_out.append(
+                f"Фаза «{phase.name}» имеет пространственную группу {sp_grp or 'P 1'} и {n_atoms} атомных позиций "
+                "(типично для расчётных CIF из RASPA / Materials Studio без симметрии). "
+                "Для метода Ритвельда рекомендуется использовать симметризованный экспериментальный CIF "
+                "(или режим Le Bail / фиксацию координат атомов)."
+            )
+        return warnings_out
 
     # ------------------------------------------------------------------
     # Управление фазами (многофазность)
@@ -2015,6 +2213,7 @@ class RietveldSession:
         self,
         phase_name: str,
         limits: tuple[float, float],
+        lebail: bool = False,
     ) -> list[BraggReflection]:
         refl_dict = self.hist.reflections()
         entry = refl_dict.get(phase_name)
@@ -2037,9 +2236,13 @@ class RietveldSession:
                 else None
             )
             f_calc_sq = (
-                float(row[9 + im])
-                if len(row) > 9 + im and np.isfinite(row[9 + im])
-                else None
+                None
+                if lebail
+                else (
+                    float(row[9 + im])
+                    if len(row) > 9 + im and np.isfinite(row[9 + im])
+                    else None
+                )
             )
             reflections.append(
                 BraggReflection(
@@ -2145,35 +2348,115 @@ class RietveldSession:
 
         return out
 
-    def _compute_weight_fractions_pct(self, active_phases: list[Any]) -> dict[str, tuple[float, float]]:
-        """Возвращает словарь {phase_name: (wt_pct, wt_esd_pct)}."""
+    def _compute_weight_fractions_pct(
+        self,
+        active_phases: list[Any],
+    ) -> tuple[dict[str, tuple[Optional[float], Optional[float]]], Optional[str]]:
+        """Возвращает ({phase_name: (wt_pct, wt_esd_pct)}, qpa_error).
+
+        Строго честный расчёт QPA:
+        - В режиме Le Bail (если хотя бы одна активная фаза в Le Bail) QPA не определён -> (None, None), error=None.
+        - При невалидных/неположительных масштабах, отсутствующей массе ячейки или сбое
+          ComputeMassFracs() возвращает (None, None) и диагностическую причину (без фабрикации 50/50%).
+        """
         if not active_phases:
-            return {}
+            return {}, None
+
+        any_lebail = self._mode == "lebail" or any(
+            bool(p.data.get("Histograms", {}).get(self.hist.name, {}).get("LeBail", False))
+            for p in active_phases
+        )
+        if any_lebail:
+            return {p.name: (None, None) for p in active_phases}, None
+
+        empty_qpa: dict[str, tuple[Optional[float], Optional[float]]] = {
+            p.name: (None, None) for p in active_phases
+        }
+
         if len(active_phases) == 1:
-            return {active_phases[0].name: (100.0, 0.0)}
+            p0 = active_phases[0]
+            hap0 = p0.data.get("Histograms", {}).get(self.hist.name, {})
+            hap_scale0 = float(hap0.get("Scale", [1.0, False])[0])
+            hist_scale0 = float(self.hist.SampleParameters.get("Scale", [1.0, False])[0])
+            if not (math.isfinite(hap_scale0) and hap_scale0 > 0.0 and math.isfinite(hist_scale0) and hist_scale0 > 0.0):
+                return (
+                    empty_qpa,
+                    f"Некорректный масштаб единственной фазы «{p0.name}» "
+                    f"(HAP Scale={hap_scale0}, Hist Scale={hist_scale0}); расчёт QPA невозможен.",
+                )
+            return {p0.name: (100.0, 0.0)}, None
 
-        # Пытаемся получить точные массовые доли с ESD через официальный метод GSAS-II
-        try:
-            mass_fracs = self.hist.ComputeMassFracs()
-            if mass_fracs:
-                return {
-                    pname: (float(val) * 100.0, float(su) * 100.0)
-                    for pname, (val, su) in mass_fracs.items()
-                }
-        except Exception:
-            pass
-
-        # Фолбэк (если ковариационная матрица еще не рассчитана): по формуле S_p * M_p
-        weights: dict[str, float] = {}
+        # Многофазный Ритвельд (>= 2 активных фаз): проверяем физичность масштабов и масс ячеек
+        total_weighted_mass = 0.0
         for p in active_phases:
             hap = p.data.get("Histograms", {}).get(self.hist.name, {})
-            scale = float(hap.get("Scale", [1.0, False])[0])
-            mass = float(p.data.get("General", {}).get("Mass", 1.0))
-            weights[p.name] = max(scale * mass, 0.0)
-        total = sum(weights.values())
-        if total <= 0.0:
-            return {p.name: (100.0 / len(active_phases), 0.0) for p in active_phases}
-        return {name: (100.0 * w / total, 0.0) for name, w in weights.items()}
+            raw_scale = hap.get("Scale", [None, False])[0]
+            if raw_scale is None or not math.isfinite(float(raw_scale)) or float(raw_scale) <= 0.0:
+                return (
+                    empty_qpa,
+                    f"Неположительный или неконечный фазовый масштаб (HAP Scale = {raw_scale}) "
+                    f"для фазы «{p.name}»; расчёт массовых долей QPA невозможен.",
+                )
+            raw_mass = p.data.get("General", {}).get("Mass")
+            if raw_mass is None or not math.isfinite(float(raw_mass)) or float(raw_mass) <= 0.0:
+                return (
+                    empty_qpa,
+                    f"Отсутствует или некорректна масса элементарной ячейки (General['Mass'] = {raw_mass}) "
+                    f"для фазы «{p.name}»; расчёт массовых долей QPA невозможен.",
+                )
+            total_weighted_mass += float(raw_scale) * float(raw_mass)
+
+        if not math.isfinite(total_weighted_mass) or total_weighted_mass <= 0.0:
+            return (
+                empty_qpa,
+                "Суммарная взвешенная масса активных фаз ≤ 0; расчёт массовых долей QPA невозможен.",
+            )
+
+        # Получаем точные массовые доли с ESD через официальный метод GSAS-II
+        try:
+            mass_fracs = self.hist.ComputeMassFracs()
+        except Exception as exc:
+            return (
+                empty_qpa,
+                f"Сбой расчёта массовых долей GSAS-II (ComputeMassFracs): {exc}",
+            )
+
+        if not isinstance(mass_fracs, dict) or not mass_fracs:
+            return (
+                empty_qpa,
+                "GSAS-II ComputeMassFracs() не вернул массовые доли фаз (ковариационная матрица не рассчитана или вырождена).",
+            )
+
+        parsed: dict[str, tuple[Optional[float], Optional[float]]] = {}
+        total_frac = 0.0
+        for p in active_phases:
+            entry = mass_fracs.get(p.name)
+            if not isinstance(entry, (tuple, list)) or len(entry) < 2:
+                return (
+                    empty_qpa,
+                    f"В ответе ComputeMassFracs() отсутствует фаза «{p.name}»; расчёт QPA невозможен.",
+                )
+            val_f = float(entry[0])
+            su_f = float(entry[1])
+            if not math.isfinite(val_f) or val_f < 0.0 or val_f > 1.0001:
+                return (
+                    empty_qpa,
+                    f"ComputeMassFracs() вернул невалидную долю ({val_f}) для фазы «{p.name}».",
+                )
+            if not math.isfinite(su_f) or su_f < 0.0:
+                return (
+                    empty_qpa,
+                    f"ComputeMassFracs() вернул невалидную погрешность ({su_f}) для фазы «{p.name}».",
+                )
+            total_frac += val_f
+            parsed[p.name] = (val_f * 100.0, su_f * 100.0)
+
+        if not math.isfinite(total_frac) or total_frac <= 0.0:
+            return (
+                empty_qpa,
+                "Суммарная массовая доля из ComputeMassFracs() ≤ 0; расчёт QPA невозможен.",
+            )
+        return parsed, None
 
     def get_results(
         self,
@@ -2217,12 +2500,23 @@ class RietveldSession:
         if isinstance(last_shifts, dict) and var_sigs:
             for v_name, sh_val in last_shifts.items():
                 sig_val = var_sigs.get(v_name)
-                if sig_val is not None and sig_val > 0.0 and math.isfinite(float(sh_val)):
+                if (
+                    sig_val is not None
+                    and math.isfinite(float(sig_val))
+                    and float(sig_val) > 0.0
+                    and sh_val is not None
+                    and math.isfinite(float(sh_val))
+                ):
                     shift_ratios.append(abs(float(sh_val)) / float(sig_val))
-        if "Max shft/sig" in rvals and rvals["Max shft/sig"] is not None:
-            shift_ratios.append(abs(float(rvals["Max shft/sig"])))
         if shift_ratios:
             max_shift_esd = float(max(shift_ratios))
+
+        cum_raw = rvals.get("Max shft/sig")
+        cumulative_shift_esd = (
+            abs(float(cum_raw))
+            if (cum_raw is not None and math.isfinite(float(cum_raw)))
+            else None
+        )
 
         metrics = FitMetrics(
             rwp=float(rwp) if rwp is not None else None,
@@ -2235,6 +2529,7 @@ class RietveldSession:
             n_vars=int(rvals.get("Nvars", len(vary_list))),
             converged=bool(rvals.get("converged", False)),
             max_shift_esd=max_shift_esd,
+            cumulative_shift_esd=cumulative_shift_esd,
         )
 
         h_id = self.hist.id
@@ -2282,7 +2577,7 @@ class RietveldSession:
             for p in all_phases
             if p.data.get("Histograms", {}).get(self.hist.name, {}).get("Use", True)
         ]
-        wt_map = self._compute_weight_fractions_pct(active_phases)
+        wt_map, qpa_error = self._compute_weight_fractions_pct(active_phases)
 
         phases_out: dict[str, PhaseResults] = {}
         for p in all_phases:
@@ -2291,6 +2586,7 @@ class RietveldSession:
             phfx = f"{p_id}:{h_id}:"
             active = bool(hap.get("Use", True))
             lebail = bool(hap.get("LeBail", False))
+            phase_is_lebail = lebail or (self._mode == "lebail")
 
             cell_vals, cell_esds = p.get_cell_and_esd()
             cell_refined = bool(p.data["General"]["Cell"][0])
@@ -2348,12 +2644,20 @@ class RietveldSession:
             )
 
             wt_val, wt_esd = wt_map.get(p.name, (None, None))
-            raw_rf = residuals.get(f"{phfx}Rf")
-            raw_rf2 = residuals.get(f"{phfx}Rf^2")
-            rf_val = float(raw_rf) if (raw_rf is not None and math.isfinite(float(raw_rf))) else None
-            rf2_val = float(raw_rf2) if (raw_rf2 is not None and math.isfinite(float(raw_rf2))) else None
+            if phase_is_lebail:
+                rf_val = None
+                rf2_val = None
+            else:
+                raw_rf = residuals.get(f"{phfx}Rf")
+                raw_rf2 = residuals.get(f"{phfx}Rf^2")
+                rf_val = float(raw_rf) if (raw_rf is not None and math.isfinite(float(raw_rf))) else None
+                rf2_val = float(raw_rf2) if (raw_rf2 is not None and math.isfinite(float(raw_rf2))) else None
             atoms = self._extract_phase_atoms(p, var_sigs, cell_vals)
-            reflections = self._extract_phase_reflections(p.name, limits) if active else []
+            reflections = (
+                self._extract_phase_reflections(p.name, limits, lebail=phase_is_lebail)
+                if active
+                else []
+            )
 
             phases_out[p.name] = PhaseResults(
                 name=p.name,
@@ -2418,6 +2722,7 @@ class RietveldSession:
             transparency=transp_param,
             instrument_profile_flags=inst_prof_flags,
             damping=self.get_damping(),
+            qpa_error=qpa_error,
         )
 
     def export_gpx_path(self) -> Path:

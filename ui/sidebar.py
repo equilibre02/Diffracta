@@ -84,6 +84,10 @@ def init_state() -> None:
         st.session_state["rp_quick_report_cache"] = None
     if "rp_peaks_cache" not in st.session_state:
         st.session_state["rp_peaks_cache"] = None
+    if "rp_result_stale" not in st.session_state:
+        st.session_state["rp_result_stale"] = False
+    if "rp_phase_warnings" not in st.session_state:
+        st.session_state["rp_phase_warnings"] = []
     if "pk_prom_sigma" not in st.session_state:
         st.session_state["pk_prom_sigma"] = 5.0
     if "pk_match_tol" not in st.session_state:
@@ -98,11 +102,24 @@ def init_state() -> None:
             st.session_state["rp_update_info"] = cached_upd
 
 
-def bump_state_version() -> None:
+def mark_model_mutated(bump_version: bool = False) -> None:
+    """Помечает текущий результат устаревшим после изменения модели и очищает кэш экспорта."""
+    st.session_state["rp_export_cache"] = None
+    st.session_state["rp_quick_report_cache"] = None
+    st.session_state["rp_peaks_cache"] = None
+    if st.session_state.get("rp_result") is not None:
+        st.session_state["rp_result_stale"] = True
+    if bump_version:
+        st.session_state["rp_state_version"] += 1
+
+
+def bump_state_version(mark_stale: bool = True) -> None:
     st.session_state["rp_state_version"] += 1
     st.session_state["rp_export_cache"] = None
     st.session_state["rp_quick_report_cache"] = None
     st.session_state["rp_peaks_cache"] = None
+    if mark_stale and st.session_state.get("rp_result") is not None:
+        st.session_state["rp_result_stale"] = True
 
 
 def _save_uploaded_file(uploaded_file: Any, target_dir: Path) -> Path:
@@ -121,7 +138,9 @@ def create_new_session(name: str) -> None:
     st.session_state["rp_prev_result"] = None
     st.session_state["rp_issues"] = []
     st.session_state["rp_last_error"] = None
-    bump_state_version()
+    st.session_state["rp_result_stale"] = False
+    st.session_state["rp_phase_warnings"] = []
+    bump_state_version(mark_stale=False)
 
 
 def open_existing_session(session_name: str) -> None:
@@ -136,7 +155,9 @@ def open_existing_session(session_name: str) -> None:
         st.session_state["rp_prev_result"] = None
         st.session_state["rp_issues"] = issues
         st.session_state["rp_last_error"] = None
-        bump_state_version()
+        st.session_state["rp_result_stale"] = False
+        st.session_state["rp_phase_warnings"] = []
+        bump_state_version(mark_stale=False)
     except Exception as exc:
         st.session_state["rp_last_error"] = (f"Не удалось открыть сессию «{session_name}»: {exc}", "")
 
@@ -156,7 +177,9 @@ def import_external_gpx(uploaded_gpx: Any, target_session_name: Optional[str] = 
         st.session_state["rp_prev_result"] = None
         st.session_state["rp_issues"] = issues
         st.session_state["rp_last_error"] = None
-        bump_state_version()
+        st.session_state["rp_result_stale"] = False
+        st.session_state["rp_phase_warnings"] = []
+        bump_state_version(mark_stale=False)
     except Exception as exc:
         st.session_state["rp_last_error"] = (f"Ошибка импорта .gpx: {exc}", "")
 
@@ -175,7 +198,8 @@ def run_refinement_step(description: str, max_cycles: int, damping: float = 0.0)
         st.session_state["rp_result"] = res
         st.session_state["rp_issues"] = issues
         st.session_state["rp_last_error"] = None
-        bump_state_version()
+        st.session_state["rp_result_stale"] = False
+        bump_state_version(mark_stale=False)
     except RefinementError as exc:
         st.session_state["rp_last_error"] = (str(exc), exc.gsas_log)
     except Exception as exc:
@@ -195,7 +219,8 @@ def apply_rollback(step_id: int) -> None:
             st.session_state["rp_prev_result"] = None
             st.session_state["rp_issues"] = analyze_refinement(current=restored, previous=None)
         st.session_state["rp_last_error"] = None
-        bump_state_version()
+        st.session_state["rp_result_stale"] = False
+        bump_state_version(mark_stale=False)
     except Exception as exc:
         st.session_state["rp_last_error"] = (f"Не удалось выполнить откат: {exc}", "")
 
@@ -360,10 +385,12 @@ def render_sidebar(sess: RietveldSession) -> None:
                         disabled=(man_l2 <= 0.0),
                     )
                 )
+                is_man_mono = man_l2 <= 0.0 or abs(man_l2 - man_l1) < 1e-6
                 rad_override = RadiationMetadata(
                     lambda1=man_l1,
-                    lambda2=man_l2 if man_l2 > 0.0 else None,
-                    ratio=man_ratio if man_l2 > 0.0 else None,
+                    lambda2=None if is_man_mono else man_l2,
+                    ratio=None if is_man_mono else man_ratio,
+                    monochromatic=is_man_mono,
                 )
 
             irf_presets = (
@@ -419,19 +446,25 @@ def render_sidebar(sess: RietveldSession) -> None:
                     st.session_state["rp_prev_result"] = None
                     st.session_state["rp_issues"] = []
                     st.session_state["rp_last_error"] = None
-                    bump_state_version()
+                    st.session_state["rp_result_stale"] = False
+                    st.session_state["rp_phase_warnings"] = []
+                    bump_state_version(mark_stale=False)
                     st.rerun()
                 except Exception as exc:
                     st.session_state["rp_last_error"] = (f"Ошибка загрузки файла: {exc}", "")
 
-            if sess.gpx is not None and sess.diffraction_data is not None:
+            if sess.gpx is not None and sess.hist is not None and sess.diffraction_data is not None:
                 rad = sess.get_radiation_info()
                 l1 = f"{rad['lambda1']:.5f}" if rad.get("lambda1") else "—"
-                l2 = f"{rad['lambda2']:.5f}" if rad.get("lambda2") else "—"
-                rr = f"{rad['ratio']:.3f}" if rad.get("ratio") else "—"
+                if rad.get("lambda2") is None and rad.get("lambda1"):
+                    rad_caption = f"Излучение: λ = `{l1}` Å (монохроматическое)"
+                else:
+                    l2 = f"{rad['lambda2']:.5f}" if rad.get("lambda2") else "—"
+                    rr = f"{rad['ratio']:.3f}" if rad.get("ratio") else "—"
+                    rad_caption = f"Излучение: λ₁ = `{l1}` Å · λ₂ = `{l2}` Å · R = `{rr}`"
                 st.caption(
                     f"Формат: `{sess.diffraction_data.source_format}` · Точек: `{sess.diffraction_data.num_points}`  \n"
-                    f"Излучение: λ₁ = `{l1}` Å · λ₂ = `{l2}` Å · R = `{rr}`"
+                    f"{rad_caption}"
                 )
 
                 render_label_with_help("Диапазон 2θ (Limits)", "limits")
@@ -452,6 +485,7 @@ def render_sidebar(sess: RietveldSession) -> None:
                 if abs(lim_lo - cur_lo) > 1e-4 or abs(lim_hi - cur_hi) > 1e-4:
                     sess.set_limits(lim_lo, lim_hi)
                     sess.save_state()
+                    mark_model_mutated()
 
                 render_label_with_help("Фон Чебышева", "background_chebyshev")
                 bkg_cfg = sess.get_background_settings()
@@ -471,6 +505,7 @@ def render_sidebar(sess: RietveldSession) -> None:
                 if n_coeffs != cur_bkg_n or ref_bkg != bool(bkg_cfg["refine"]):
                     sess.set_background(n_coeffs=n_coeffs, refine=ref_bkg)
                     sess.save_state()
+                    mark_model_mutated()
 
                 render_label_with_help("Фоновые пики (аморфное гало)", "background_peaks")
                 with st.expander("Настройка фоновых пиков", expanded=False):
@@ -516,6 +551,7 @@ def render_sidebar(sess: RietveldSession) -> None:
                         if (r_p, r_i, r_s) != (bpk.refine_pos, bpk.refine_int, bpk.refine_sig):
                             sess.set_background_peak_flags(bpk.index, refine_pos=r_p, refine_int=r_i, refine_sig=r_s)
                             sess.save_state()
+                            mark_model_mutated()
                         if c4.button("×", key=f"bp_del_{bpk.index}_v{v}", help="Удалить фоновый пик"):
                             sess.remove_background_peak(bpk.index)
                             bump_state_version()
@@ -580,15 +616,22 @@ def render_sidebar(sess: RietveldSession) -> None:
                 )
                 if up_cifs and st.button("+ Добавить загруженные .cif", key="btn_add_cifs", width="stretch"):
                     uploads_dir = sess.session_dir / "_uploads"
+                    collected_warnings: list[str] = []
                     for cif_f in up_cifs:
                         saved_cif = _save_uploaded_file(cif_f, uploads_dir)
-                        sess.add_phase(saved_cif)
+                        added_name = sess.add_phase(saved_cif)
+                        collected_warnings.extend(sess.get_phase_warnings(added_name))
+                    st.session_state["rp_phase_warnings"] = collected_warnings
                     bump_state_version()
                     st.rerun()
 
                 phase_names = sess.get_phase_names()
                 active_names = sess.get_phase_names(active_only=True)
                 snap = _get_live_snapshot(sess)
+
+                for pname in phase_names:
+                    for warn_msg in sess.get_phase_warnings(pname):
+                        st.warning(warn_msg)
 
                 if not phase_names:
                     st.warning("Добавьте хотя бы одну фазу .cif.")
@@ -631,6 +674,7 @@ def render_sidebar(sess: RietveldSession) -> None:
                         if new_scale_ref != cur_scale_ref:
                             sess.set_scale_refinement(new_scale_ref)
                             sess.save_state()
+                            mark_model_mutated()
 
                     render_label_with_help("Параметры элементарной ячейки (Cell)", "cell")
                     for pname in active_names:
@@ -644,6 +688,7 @@ def render_sidebar(sess: RietveldSession) -> None:
                         if new_cell_ref != cur_cell_ref:
                             sess.set_cell_refinement(new_cell_ref, phase_name=pname)
                             sess.save_state()
+                            mark_model_mutated()
 
                     st.markdown("**Геометрия дифрактометра**")
                     cur_geom = sess.get_sample_geometry()
@@ -674,6 +719,7 @@ def render_sidebar(sess: RietveldSession) -> None:
                         if new_zero_ref != cur_zero_ref:
                             sess.set_zero_shift(new_zero_ref)
                             sess.save_state()
+                            mark_model_mutated()
 
                         with st.expander("Доп. поправки (для фокусирующей геометрии)", expanded=False):
                             st.caption("Для параллельного пучка смещение образца и прозрачность обычно выключены.")
@@ -686,6 +732,7 @@ def render_sidebar(sess: RietveldSession) -> None:
                             if new_disp_ref != cur_disp_ref:
                                 sess.set_sample_displacement(new_disp_ref)
                                 sess.save_state()
+                                mark_model_mutated()
 
                             render_label_with_help("Прозрачность образца (Transparency)", "transparency")
                             new_tr_ref = st.checkbox(
@@ -696,6 +743,7 @@ def render_sidebar(sess: RietveldSession) -> None:
                             if new_tr_ref != cur_tr_ref:
                                 sess.set_transparency(new_tr_ref)
                                 sess.save_state()
+                                mark_model_mutated()
 
                     elif chosen_geom == "bragg_brentano":
                         render_label_with_help("Смещение образца (Sample displacement)", "sample_displacement")
@@ -707,6 +755,7 @@ def render_sidebar(sess: RietveldSession) -> None:
                         if new_disp_ref != cur_disp_ref:
                             sess.set_sample_displacement(new_disp_ref)
                             sess.save_state()
+                            mark_model_mutated()
 
                         render_label_with_help("Прозрачность образца (Transparency)", "transparency")
                         new_tr_ref = st.checkbox(
@@ -717,6 +766,7 @@ def render_sidebar(sess: RietveldSession) -> None:
                         if new_tr_ref != cur_tr_ref:
                             sess.set_transparency(new_tr_ref)
                             sess.save_state()
+                            mark_model_mutated()
 
                         render_label_with_help("Нулевой сдвиг (Zero-shift)", "zero_shift")
                         new_zero_ref = st.checkbox(
@@ -727,6 +777,7 @@ def render_sidebar(sess: RietveldSession) -> None:
                         if new_zero_ref != cur_zero_ref:
                             sess.set_zero_shift(new_zero_ref)
                             sess.save_state()
+                            mark_model_mutated()
 
                     else:  # debye_scherrer
                         render_label_with_help("Нулевой сдвиг (Zero-shift)", "zero_shift")
@@ -738,6 +789,7 @@ def render_sidebar(sess: RietveldSession) -> None:
                         if new_zero_ref != cur_zero_ref:
                             sess.set_zero_shift(new_zero_ref)
                             sess.save_state()
+                            mark_model_mutated()
 
                         render_label_with_help("Смещение капилляра (DisplaceX)", "sample_displacement")
                         new_disp_ref = st.checkbox(
@@ -748,6 +800,7 @@ def render_sidebar(sess: RietveldSession) -> None:
                         if new_disp_ref != cur_disp_ref:
                             sess.set_sample_displacement(new_disp_ref)
                             sess.save_state()
+                            mark_model_mutated()
 
                         with st.expander("Доп. поправки (плоский образец)", expanded=False):
                             st.caption("Поправка Transparency для плоской пластины обычно не используется в капилляре.")
@@ -760,6 +813,7 @@ def render_sidebar(sess: RietveldSession) -> None:
                             if new_tr_ref != cur_tr_ref:
                                 sess.set_transparency(new_tr_ref)
                                 sess.save_state()
+                                mark_model_mutated()
 
         # ------------------------------------------------------------------
         # ШАГ 3: Профиль пиков
@@ -809,6 +863,7 @@ def render_sidebar(sess: RietveldSession) -> None:
                             size_value=new_size_val if size_changed else None,
                         )
                         sess.save_state()
+                        mark_model_mutated()
 
                     render_label_with_help("Микродеформации (Mustrain)", "mustrain")
                     cur_ms_ref = bool(ph_snap.mustrain.refined)
@@ -836,17 +891,35 @@ def render_sidebar(sess: RietveldSession) -> None:
                             mustrain_value=new_ms_val if ms_changed else None,
                         )
                         sess.save_state()
+                        mark_model_mutated()
 
                 render_label_with_help("Асимметрия пиков (SH/L)", "sh_l")
                 cur_shl_ref = bool(snap.sh_l.refined) if snap else False
+                cur_shl_raw = float(snap.sh_l.value) if snap else 0.002
+                cur_shl_ui = _clamp(round(cur_shl_raw, 4), 0.0001, 0.2500, fallback=0.002)
                 new_shl_ref = st.checkbox(
                     "Уточнять SH/L",
                     value=cur_shl_ref,
                     key=f"chk_shl_v{v}",
                 )
-                if new_shl_ref != cur_shl_ref:
-                    sess.set_profile_refinement(refine_shl=new_shl_ref)
+                new_shl_val = st.number_input(
+                    "Начальный SH/L",
+                    min_value=0.0001,
+                    max_value=0.2500,
+                    value=cur_shl_ui,
+                    step=0.005,
+                    format="%.4f",
+                    help="Параметр аксиальной дивергенции Finger–Cox–Jephcoat (обычно 0.0020–0.0500).",
+                    key=f"num_shl_v{v}",
+                )
+                shl_changed = abs(new_shl_val - cur_shl_ui) > 1e-5
+                if new_shl_ref != cur_shl_ref or shl_changed:
+                    sess.set_profile_refinement(
+                        refine_shl=new_shl_ref,
+                        shl_value=new_shl_val if shl_changed else None,
+                    )
                     sess.save_state()
+                    mark_model_mutated()
 
                 with st.expander("Расширенные параметры: инструментальный профиль (U, V, W, X, Y)", expanded=False):
                     render_label_with_help("Инструментальные U, V, W, X, Y", "instrument_uvwxy")
@@ -868,6 +941,7 @@ def render_sidebar(sess: RietveldSession) -> None:
                     if updates:
                         sess.set_instrument_profile_refinement(**updates)
                         sess.save_state()
+                        mark_model_mutated()
 
         # ------------------------------------------------------------------
         # ШАГ 4: Структура и текстура
@@ -908,6 +982,7 @@ def render_sidebar(sess: RietveldSession) -> None:
                                 hkl=new_hkl,
                             )
                             sess.save_state()
+                            mark_model_mutated()
 
                 st.divider()
                 render_label_with_help("Групповое уточнение U_iso (B_overall)", "atom_uiso")
@@ -957,9 +1032,16 @@ def render_sidebar(sess: RietveldSession) -> None:
         # ------------------------------------------------------------------
         elif wizard_step == WIZARD_STEPS[4]:
             cur_res: Optional[RefinementResult] = st.session_state.get("rp_result")
+            is_stale: bool = bool(st.session_state.get("rp_result_stale", False))
             if sess.gpx is None or cur_res is None:
                 st.info("Сначала выполните хотя бы один шаг уточнения, чтобы сформировать графики и таблицы.")
             else:
+                if is_stale:
+                    st.warning(
+                        "Модель или параметры уточнения были изменены после последнего расчёта. "
+                        "Запустите уточнение повторно («▸ Запустить уточнение»), чтобы синхронизировать "
+                        "`project.gpx` с графиками и таблицами перед экспортом."
+                    )
                 exp_style = st.selectbox("Стиль графика", ["iucr", "acs", "elsevier"], format_func=str.upper, key="exp_style")
                 exp_dpi = st.selectbox("Разрешение PNG (DPI)", [300, 600], key="exp_dpi")
                 lo_lim = float(round(cur_res.limits[0], 2))
@@ -975,7 +1057,13 @@ def render_sidebar(sess: RietveldSession) -> None:
                 exp_show_bkg = st.checkbox("Показывать кривую фона", value=True, key="exp_show_bkg")
                 exp_show_metrics = st.checkbox("Показывать блок метрик", value=True, key="exp_show_metrics")
 
-                if st.button("Подготовить файлы экспорта", key="btn_prepare_export", type="secondary", width="stretch"):
+                if st.button(
+                    "Подготовить файлы экспорта",
+                    key="btn_prepare_export",
+                    type="secondary",
+                    width="stretch",
+                    disabled=is_stale,
+                ):
                     crop = exp_range if (abs(exp_range[0] - lo_lim) > 1e-3 or abs(exp_range[1] - hi_lim) > 1e-3) else None
                     cur_issues = st.session_state.get("rp_issues") or analyze_refinement(cur_res)
                     st.session_state["rp_export_cache"] = build_export_bundle_artifacts(
@@ -989,7 +1077,7 @@ def render_sidebar(sess: RietveldSession) -> None:
                         issues=cur_issues,
                     )
 
-                cache = st.session_state.get("rp_export_cache")
+                cache = None if is_stale else st.session_state.get("rp_export_cache")
                 if cache:
                     st.image(cache["png"], caption=f"Публикационный график ({cache['dpi']} DPI)", width="stretch")
 
@@ -1138,6 +1226,7 @@ def render_sidebar(sess: RietveldSession) -> None:
         if sess.gpx is not None and abs(damping_val - cur_damp) > 1e-4:
             sess.set_damping(damping_val)
             sess.save_state()
+            mark_model_mutated()
 
         if st.button(
             "▸ Запустить уточнение",
