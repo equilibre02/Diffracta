@@ -13,6 +13,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 from dataclasses import dataclass
 from enum import Enum
@@ -256,6 +257,82 @@ def check_light_atom_xyz_risk(atoms_to_refine: Iterable[Any]) -> Optional[Diagno
     )
 
 
+def _results_comparable_for_rwp(
+    current: RefinementResult,
+    previous: RefinementResult,
+) -> tuple[bool, str]:
+    """Проверяет, сопоставимы ли два шага по режиму, диапазону 2θ, исключениям и активным фазам."""
+    reasons: list[str] = []
+    if current.mode != previous.mode:
+        reasons.append(f"режим уточнения ({previous.mode} → {current.mode})")
+    if (
+        abs(float(current.limits[0]) - float(previous.limits[0])) > 1e-3
+        or abs(float(current.limits[1]) - float(previous.limits[1])) > 1e-3
+    ):
+        reasons.append(
+            f"границы 2θ ({previous.limits[0]:.2f}–{previous.limits[1]:.2f}° → "
+            f"{current.limits[0]:.2f}–{current.limits[1]:.2f}°)"
+        )
+    cur_excl = sorted((round(float(a), 3), round(float(b), 3)) for a, b in current.excluded_regions)
+    prev_excl = sorted((round(float(a), 3), round(float(b), 3)) for a, b in previous.excluded_regions)
+    if cur_excl != prev_excl:
+        reasons.append("исключённые области 2θ")
+    cur_phases = {ph.name for ph in current.phases.values() if ph.active}
+    prev_phases = {ph.name for ph in previous.phases.values() if ph.active}
+    if cur_phases != prev_phases:
+        reasons.append("набор активных фаз")
+    return (len(reasons) == 0), ", ".join(reasons)
+
+
+def _find_non_finite_fields(current: RefinementResult) -> list[str]:
+    """Ищет NaN / Inf в метриках, глобальных и фазовых параметрах RefinementResult."""
+    bad: list[str] = []
+    m = current.metrics
+    for name, val in (
+        ("R_wp", m.rwp),
+        ("R_p", m.rp),
+        ("R_exp", m.rexp),
+        ("GOF", m.gof),
+        ("chi^2", m.chi2),
+        ("chisq_total", m.chisq_total),
+        ("Max Δ/σ", m.max_shift_esd),
+    ):
+        if val is not None and not math.isfinite(float(val)):
+            bad.append(name)
+
+    for name, param in (
+        ("Zero", current.zero),
+        (current.sample_displacement_key, current.sample_displacement),
+        ("SH/L", current.sh_l),
+        ("Transparency", current.transparency),
+        ("Scale", current.histogram_scale),
+    ):
+        if not math.isfinite(float(param.value)):
+            bad.append(name)
+
+    for ph in current.phases.values():
+        if not ph.active:
+            continue
+        for pname, val in (
+            (f"{ph.name}.Size", ph.size.value),
+            (f"{ph.name}.Mustrain", ph.mustrain.value),
+            (f"{ph.name}.MD", ph.march_dollase.value),
+            (f"{ph.name}.a", ph.cell.a.value),
+            (f"{ph.name}.b", ph.cell.b.value),
+            (f"{ph.name}.c", ph.cell.c.value),
+            (f"{ph.name}.V", ph.cell.volume.value),
+        ):
+            if not math.isfinite(float(val)):
+                bad.append(pname)
+        for atom in ph.atoms:
+            if not all(
+                math.isfinite(float(v))
+                for v in (atom.x, atom.y, atom.z, atom.frac, atom.u_iso)
+            ):
+                bad.append(f"{ph.name}.{atom.label}")
+    return bad
+
+
 class RietveldCritic:
     """Анализатор физической корректности и сходимости результатов уточнения GSAS-II."""
 
@@ -304,30 +381,104 @@ class RietveldCritic:
         phase_name_map = {ph.phase_id: ph.name for ph in current.phases.values()}
         active_phases = [ph for ph in current.phases.values() if ph.active]
 
-        # 1. Деградация сходимости (рост R_wp относительно предыдущего шага)
+        # 0. Проверка конечности (NaN / Inf) всех ключевых метрик и параметров (P1-03)
+        non_finite = _find_non_finite_fields(current)
+        if non_finite:
+            issues.append(
+                DiagnosticIssue(
+                    severity=DiagnosticSeverity.ERROR,
+                    code="NON_FINITE_VALUES",
+                    title=f"Обнаружены неконечные значения (NaN/Inf): {', '.join(non_finite[:5])}",
+                    explanation=(
+                        "В метриках или параметрах шага обнаружены неконечные числовые значения "
+                        f"({', '.join(non_finite)}). Такой расчёт математически невалиден и не может "
+                        "использоваться для интерпретации или публикации."
+                    ),
+                    recommendation=(
+                        "Откатите шаг (Undo), уменьшите число одновременно уточняемых параметров "
+                        "и проверьте начальные значения профиля/ячейки."
+                    ),
+                )
+            )
+
+        # 0.1 Непуассоновская статистика дробных отсчётов без столбца σ (P1-01)
+        noise_ratio = getattr(current, "noise_variance_ratio", None)
+        is_frac_counts = bool(getattr(current, "is_fractional_counts", False))
+        has_explicit_esd = bool(getattr(current, "has_explicit_esd", False))
+        if (
+            is_frac_counts
+            and not has_explicit_esd
+            and noise_ratio is not None
+            and math.isfinite(float(noise_ratio))
+            and (float(noise_ratio) < 0.7 or float(noise_ratio) > 1.4)
+        ):
+            r_val = float(noise_ratio)
+            issues.append(
+                DiagnosticIssue(
+                    severity=DiagnosticSeverity.WARNING,
+                    code="NON_POISSON_COUNTS",
+                    title=f"Непуассоновская статистика дробных отсчётов (σ²/I ≈ {r_val:.2f})",
+                    explanation=(
+                        "Интенсивности дифрактограммы содержат дробные значения без явного столбца σ "
+                        f"(вероятно, пересчёт в имп/с, усреднение или нормировка), а эмпирическая оценка "
+                        f"отношения дисперсии шума к интенсивности на фоне составила σ²/I ≈ {r_val:.2f} "
+                        "(для сырых пуассоновских отсчётов ожидается ≈ 1.0). Использование стандартных "
+                        "весов σ = √I систематически смещает R_exp, GOF и χ² (при этом R_wp и "
+                        "масштабированные на GOF погрешности ESD параметров остаются инвариантными)."
+                    ),
+                    recommendation=(
+                        "Учитывайте смещение R_exp / GOF при интерпретации качества подгонки; "
+                        "для точных статистических метрик экспортируйте спектр в сырых импульсах "
+                        "или в 3-колоночном формате .xye с истинными погрешностями σ."
+                    ),
+                )
+            )
+
+        # 1. Деградация сходимости (рост R_wp относительно предыдущего сопоставимого шага)
         if (
             previous is not None
             and current.metrics.rwp is not None
             and previous.metrics.rwp is not None
+            and math.isfinite(float(current.metrics.rwp))
+            and math.isfinite(float(previous.metrics.rwp))
         ):
             delta_rwp = current.metrics.rwp - previous.metrics.rwp
             if delta_rwp > self.rwp_increase_tolerance:
-                issues.append(
-                    DiagnosticIssue(
-                        severity=DiagnosticSeverity.ERROR,
-                        code="RWP_DEGRADED",
-                        title=f"Ухудшение сходимости: R_wp вырос на +{delta_rwp:.2f}%",
-                        explanation=(
-                            f"Взвешенный профильный фактор ухудшился с {previous.metrics.rwp:.2f}% "
-                            f"до {current.metrics.rwp:.2f}% (прирост +{delta_rwp:.2f}% > {self.rwp_increase_tolerance:.2f}%). "
-                            "Уточнение сошлось в худший локальный минимум или разошлось из-за неудачной комбинации параметров."
-                        ),
-                        recommendation=(
-                            "Нажмите «Откатить шаг (Undo)», чтобы вернуться к предыдущему устойчивому "
-                            "состоянию .gpx, и включайте новые параметры по одному (при необходимости используйте Damping)."
-                        ),
+                comparable, diff_reason = _results_comparable_for_rwp(current, previous)
+                if comparable:
+                    issues.append(
+                        DiagnosticIssue(
+                            severity=DiagnosticSeverity.ERROR,
+                            code="RWP_DEGRADED",
+                            title=f"Ухудшение сходимости: R_wp вырос на +{delta_rwp:.2f}%",
+                            explanation=(
+                                f"Взвешенный профильный фактор ухудшился с {previous.metrics.rwp:.2f}% "
+                                f"до {current.metrics.rwp:.2f}% (прирост +{delta_rwp:.2f}% > {self.rwp_increase_tolerance:.2f}%). "
+                                "Уточнение сошлось в худший локальный минимум или разошлось из-за неудачной комбинации параметров."
+                            ),
+                            recommendation=(
+                                "Нажмите «Откатить шаг (Undo)», чтобы вернуться к предыдущему устойчивому "
+                                "состоянию .gpx, и включайте новые параметры по одному (при необходимости используйте Damping)."
+                            ),
+                        )
                     )
-                )
+                else:
+                    issues.append(
+                        DiagnosticIssue(
+                            severity=DiagnosticSeverity.INFO,
+                            code="RWP_INCOMPARABLE_STEPS",
+                            title=f"Изменение R_wp (+{delta_rwp:.2f}%) между несопоставимыми шагами",
+                            explanation=(
+                                f"R_wp изменился с {previous.metrics.rwp:.2f}% до {current.metrics.rwp:.2f}%, "
+                                f"но шаги несопоставимы напрямую, так как изменились: {diff_reason}. "
+                                "Сравнение R_wp корректно только при одинаковых данных, диапазоне, режиме и наборе фаз."
+                            ),
+                            recommendation=(
+                                "Оценивайте качество текущего шага по разностной кривой и абсолютным метрикам "
+                                "внутри новой постановки задачи."
+                            ),
+                        )
+                    )
 
         # 2. Проверка профиля пиков (Mustrain, Size, SH/L)
         profile_has_error = False
@@ -409,6 +560,51 @@ class RietveldCritic:
                     recommendation=(
                         "Зафиксируйте SH/L на значении из приборного файла .instprm (или 0.002–0.02) "
                         "и проверьте малоугловую область разностной кривой."
+                    ),
+                )
+            )
+
+        # 2.1 Вырождение профиля: одновременное уточнение инструментальных U/V/W/X/Y с Size или Mustrain (P1-03)
+        refined_inst_prof = [k for k, v in current.instrument_profile_flags.items() if v]
+        sample_prof_phases = [ph.name for ph in active_phases if ph.size.refined or ph.mustrain.refined]
+        if refined_inst_prof and sample_prof_phases:
+            issues.append(
+                DiagnosticIssue(
+                    severity=DiagnosticSeverity.WARNING,
+                    code="PROFILE_DEGENERACY",
+                    title=(
+                        f"Вырождение профиля: инструментальные {', '.join(refined_inst_prof)} "
+                        "вместе с Size/Mustrain"
+                    ),
+                    explanation=(
+                        f"Одновременно уточняются инструментальные параметры ({', '.join(refined_inst_prof)}) "
+                        f"и микроструктурное уширение образца (Size/Mustrain для фаз: {', '.join(sample_prof_phases)}). "
+                        "Приборное и образцовое уширение имеют одинаковую угловую зависимость (tan θ / 1/cos θ) "
+                        "и взаимно вырождаются, делая оценки ОКР и микродеформаций нефизичными."
+                    ),
+                    recommendation=(
+                        "Зафиксируйте инструментальные U, V, W, X, Y из откалиброванного .irf "
+                        "и уточняйте только Size/Mustrain образца (либо наоборот при калибровке эталона)."
+                    ),
+                )
+            )
+
+        # 2.2 Отрицательная прозрачность образца (Transparency < 0) (P1-03)
+        tr_val = float(current.transparency.value)
+        if (current.transparency.refined or abs(tr_val) > 1e-6) and math.isfinite(tr_val) and tr_val < 0.0:
+            issues.append(
+                DiagnosticIssue(
+                    severity=DiagnosticSeverity.WARNING,
+                    code="NEGATIVE_TRANSPARENCY",
+                    title=f"Нефизичная отрицательная прозрачность Transparency = {tr_val:.4f} см",
+                    explanation=(
+                        f"Параметр прозрачности образца (1/μ_eff) принял отрицательное значение ({tr_val:.4f} см < 0), "
+                        "что физически невозможно (линейный коэффициент поглощения μ_eff положителен). "
+                        "Обычно это указывает на корреляцию с Zero-shift или Sample displacement."
+                    ),
+                    recommendation=(
+                        "Отключите уточнение Transparency, сбросьте значение в 0.0 и проверьте "
+                        "выбранную геометрию съёмки."
                     ),
                 )
             )
@@ -556,6 +752,16 @@ class RietveldCritic:
                     issues.append(light_warn)
 
             md_val = ph.march_dollase.value
+            md_esd = (
+                float(ph.march_dollase.esd)
+                if (
+                    ph.march_dollase.refined
+                    and ph.march_dollase.esd is not None
+                    and math.isfinite(float(ph.march_dollase.esd))
+                    and float(ph.march_dollase.esd) > 0.0
+                )
+                else 0.0
+            )
             if md_val < self.md_min or md_val > self.md_max:
                 issues.append(
                     DiagnosticIssue(
@@ -575,7 +781,7 @@ class RietveldCritic:
                         ),
                     )
                 )
-            elif ph.march_dollase.refined and abs(md_val - 1.0) > 0.08:
+            elif ph.march_dollase.refined and abs(md_val - 1.0) > max(0.08, 3.0 * md_esd):
                 habit = (
                     "пластинчатый (чешуйчатый) габитус кристаллитов"
                     if md_val < 1.0
@@ -588,7 +794,7 @@ class RietveldCritic:
                         title=f"Выраженная текстура по оси {ph.march_dollase_hkl} ({ph.name})",
                         explanation=(
                             f"Уточненный коэффициент March–Dollase для фазы «{ph.name}» составил {md_val:.3f} "
-                            f"(заметное отклонение от изотропного значения 1.0), что указывает на {habit} "
+                            f"(статистически значимое отклонение от изотропного значения 1.0), что указывает на {habit} "
                             f"с преимущественной ориентацией вдоль {ph.march_dollase_hkl}."
                         ),
                         recommendation=(
@@ -599,6 +805,10 @@ class RietveldCritic:
                 )
             elif (
                 current.mode == "rietveld"
+                and not ph.lebail
+                and current.metrics.converged
+                and not zero_has_error
+                and not profile_has_error
                 and not ph.march_dollase.refined
                 and abs(md_val - 1.0) <= 0.08
                 and ph.reflections
@@ -614,16 +824,16 @@ class RietveldCritic:
                         DiagnosticIssue(
                             severity=DiagnosticSeverity.INFO,
                             code="TEXTURE_DETECTED_HINT",
-                            title=f"Признаки текстуры (разброс Fo²/Fc² = {tex_report.spread_factor:.1f}×, {ph.name})",
+                            title=f"Аномалия интенсивностей Fo²/Fc² (разброс {tex_report.spread_factor:.1f}×, {ph.name})",
                             explanation=(
                                 f"Для фазы «{ph.name}» отношение наблюдаемых и расчетных интенсивностей "
-                                f"Fo²/Fc² по сильным рефлексам меняется в {tex_report.spread_factor:.1f} раз "
-                                f"при выключенной поправке March–Dollase. Это характерно для преимущественной "
-                                "ориентации кристаллитов (либо неучтенных дефектов/замещения в структуре)."
+                                f"Fo²/Fc² по нескольким сильным рефлексам меняется в {tex_report.spread_factor:.1f} раз "
+                                f"при выключенной поправке March–Dollase. Это может указывать на преимущественную "
+                                "ориентацию кристаллитов, неучтённые дефекты/замещение или перекрытие с примесной фазой."
                             ),
                             recommendation=(
                                 f"Откройте вкладку «Фазовый скрининг и текстура» для анализа Fo²/Fc² "
-                                f"и при наличии признаков текстуры проверьте March–Dollase для осей {axes_str}."
+                                f"и при подтверждении текстуры проверьте March–Dollase для осей {axes_str}."
                             ),
                         )
                     )
@@ -667,9 +877,11 @@ class RietveldCritic:
                     )
                 )
 
-        # 5.1 Проверка сходимости МНК (Max shift/ESD и флаг converged)
+        # 5.1 Проверка сходимости МНК (Max shift/ESD и флаг converged — независимо от наличия max_shift_esd!)
         ms = current.metrics.max_shift_esd
-        if ms is not None and (abs(ms) > self.max_shift_esd_threshold or not current.metrics.converged):
+        if ms is not None and math.isfinite(float(ms)) and (
+            abs(ms) > self.max_shift_esd_threshold or not current.metrics.converged
+        ):
             issues.append(
                 DiagnosticIssue(
                     severity=DiagnosticSeverity.WARNING,
@@ -684,6 +896,22 @@ class RietveldCritic:
                     recommendation=(
                         "Повторите шаг с теми же параметрами или увеличьте число циклов (например, до 10–20). "
                         "Если параметры осциллируют или R_wp скачет, включите демпфирование (Damping = 0.3–0.5)."
+                    ),
+                )
+            )
+        elif not current.metrics.converged:
+            issues.append(
+                DiagnosticIssue(
+                    severity=DiagnosticSeverity.WARNING,
+                    code="NOT_CONVERGED",
+                    title="МНК не достиг сходимости (converged = False)",
+                    explanation=(
+                        "Алгоритм Левенберга–Марквардта завершил шаг без подтверждения сходимости "
+                        "(флаг converged=False, данные о последнем сдвиге Δ/σ отсутствуют)."
+                    ),
+                    recommendation=(
+                        "Увеличьте число циклов уточнения или включите демпфирование (Damping = 0.3–0.5) "
+                        "и проверьте корреляции параметров."
                     ),
                 )
             )

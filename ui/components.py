@@ -285,13 +285,8 @@ def render_kpi_row(
             size_nm = ph.size.value * 1000.0
             size_esd_nm = ph.size.esd * 1000.0 if (ph.size.refined and ph.size.esd) else None
             size_fmt = format_val_esd(size_nm, size_esd_nm, fixed_suffix=not ph.size.refined, fixed_decimals=1)
-            is_cubic = (
-                abs(c.a.value - c.b.value) < 1e-3
-                and abs(c.a.value - c.c.value) < 1e-3
-                and abs(c.alpha.value - 90.0) < 0.05
-                and abs(c.beta.value - 90.0) < 0.05
-                and abs(c.gamma.value - 90.0) < 0.05
-            )
+            laue_norm = str(c.crystal_system or "").strip().lower().replace("-", "")
+            is_cubic = laue_norm in ("m3", "m3m", "cubic")
             if is_cubic:
                 a_esd = c.a.esd if (c.a.refined and c.a.esd) else None
                 a_fmt = format_val_esd(c.a.value, a_esd, fixed_suffix=not c.a.refined)
@@ -467,6 +462,7 @@ def render_atoms_editor(
         width="stretch",
     ):
         session.set_group_uiso_refinement(phase_name, refine_u=True, coupled=True)
+        session.save_state()
         return True
     if g2.button(
         "U_iso для всех атомов",
@@ -475,6 +471,7 @@ def render_atoms_editor(
         width="stretch",
     ):
         session.set_group_uiso_refinement(phase_name, refine_u=True, coupled=use_coupled)
+        session.save_state()
         return True
     if g3.button(
         "U_iso (тяж.)",
@@ -483,6 +480,7 @@ def render_atoms_editor(
         width="stretch",
     ):
         session.set_group_uiso_refinement(phase_name, refine_u=True, heavy_only=True, coupled=use_coupled)
+        session.save_state()
         return True
     if g4.button(
         "Снять все флаги",
@@ -491,6 +489,7 @@ def render_atoms_editor(
         width="stretch",
     ):
         session.clear_all_atom_refinements(phase_name)
+        session.save_state()
         return True
 
     unique_elements = sorted({a.element for a in atoms if a.element})
@@ -510,6 +509,7 @@ def render_atoms_editor(
             session.set_group_uiso_refinement(
                 phase_name, refine_u=True, elements=selected_elems, coupled=use_coupled
             )
+            session.save_state()
             return True
         if ge3.button(
             "Выкл. U_iso",
@@ -520,6 +520,7 @@ def render_atoms_editor(
             session.set_group_uiso_refinement(
                 phase_name, refine_u=False, elements=selected_elems, coupled=False
             )
+            session.save_state()
             return True
 
     rows = []
@@ -579,19 +580,42 @@ def render_atoms_editor(
         if light_warning is not None:
             render_diagnostic_card(light_warning, theme=theme)
 
+    if any(a.adp_type == "A" for a in atoms):
+        st.caption(
+            "Примечание: часть атомов задана анизотропно (`Тип = A`). При включении флага «Уточн. U_iso» "
+            "атом автоматически переводится в изотропный режим (`A → I`) с сохранением эквивалентного U_eq."
+        )
+
+    orig_flags_by_label = {
+        a.label: (
+            "X" in a.refine_flags.upper(),
+            "U" in a.refine_flags.upper(),
+            "F" in a.refine_flags.upper(),
+        )
+        for a in atoms
+    }
+
     if st.button(
         "Применить флаги атомов в проект",
         key=f"btn_apply_atoms_{phase_name}_v{state_version}",
         type="secondary",
     ):
+        any_changed = False
         for _, row in edited.iterrows():
+            lbl = str(row["Метка"])
+            new_triple = (bool(row["XYZ"]), bool(row["U_iso"]), bool(row["Frac"]))
+            if orig_flags_by_label.get(lbl) == new_triple:
+                continue
             session.set_atom_refinement(
                 phase_name=phase_name,
-                atom_label=str(row["Метка"]),
-                refine_xyz=bool(row["XYZ"]),
-                refine_u=bool(row["U_iso"]),
-                refine_frac=bool(row["Frac"]),
+                atom_label=lbl,
+                refine_xyz=new_triple[0],
+                refine_u=new_triple[1],
+                refine_frac=new_triple[2],
             )
+            any_changed = True
+        if any_changed:
+            session.save_state()
         if had_equiv and not session.has_coupled_uiso_constraint(phase_name):
             st.session_state["rp_atom_equiv_notice"] = (
                 f"Снятие флага U_iso у части атомов фазы «{phase_name}» автоматически "
@@ -1024,6 +1048,7 @@ def render_phase_screening_and_texture_tab(
                         refine=True,
                         hkl=chosen_axis,
                     )
+                    session.save_state()
                     return True
 
     return False

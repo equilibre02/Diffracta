@@ -31,7 +31,7 @@ st.set_page_config(
     initial_sidebar_state="expanded",
 )
 
-from core.gsas_engine import RefinementResult, RietveldSession
+from core.gsas_engine import EngineError, RefinementResult, RietveldSession
 from core.phase_analysis import ExperimentalPeak, detect_experimental_peaks
 from core.updater import UpdateCheckResult, check_for_updates, is_allowed_github_url, resolve_github_repo
 from ui.components import (
@@ -49,7 +49,16 @@ from ui.styles import THEME_LABELS, brand_logo_svg, inject_custom_css, severity_
 
 def main() -> None:
     """Точка входа веб-приложения Diffracta."""
-    init_state()
+    try:
+        init_state()
+    except EngineError as exc:
+        st.error(
+            f"Не удалось инициализировать расчётный движок GSAS-II ({APP_NAME} v{APP_VERSION}). "
+            "Проверьте целостность conda-среды `env/` (выполните `install.bat` или `update.bat --check-only`)."
+        )
+        with st.expander("Подробности ошибки инициализации"):
+            st.code(str(exc), language="text")
+        return
 
     cur_theme: str = st.session_state["rp_theme"]
     inject_custom_css(theme=cur_theme)
@@ -298,6 +307,8 @@ def main() -> None:
                     two_theta=sess.diffraction_data.two_theta,
                     intensity=sess.diffraction_data.intensity,
                     lambda1=float(lam1_val),
+                    lambda2=rad_info.get("lambda2"),
+                    wavelength_ratio=rad_info.get("ratio"),
                     limits=cur_limits,
                     excluded_regions=live_excl,
                     prominence_sigma=pk_sigma,

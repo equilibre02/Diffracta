@@ -83,8 +83,12 @@ set "EXIT_CODE=%ERRORLEVEL%"
 
 echo.
 if exist "%APP_DIR%update.bat.new" (
-    move /y "%APP_DIR%update.bat.new" "%APP_DIR%update.bat" >nul 2>&1
-    echo [Diffracta] Сценарий update.bat обновлён.
+    if "%EXIT_CODE%"=="0" (
+        move /y "%APP_DIR%update.bat.new" "%APP_DIR%update.bat" >nul 2>&1
+        echo [Diffracta] Сценарий update.bat обновлён.
+    ) else (
+        del /f /q "%APP_DIR%update.bat.new" >nul 2>&1
+    )
     if "%~1"=="" pause
     exit /b %EXIT_CODE%
 )

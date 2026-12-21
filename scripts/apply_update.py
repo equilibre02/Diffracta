@@ -679,7 +679,7 @@ def _apply_managed_paths(
 
 
 def run_self_check(target_dir: Path, python_exe: Path) -> tuple[bool, str]:
-    """Выполняет проверку импорта обновлённых модулей в отдельном чистом подпроцессе."""
+    """Выполняет проверку импорта обновлённых модулей (и PyArrow + GSAS-II для полной установки) в подпроцессе."""
     target = Path(target_dir).resolve()
     py = Path(python_exe)
     modules_to_check: list[str] = []
@@ -689,7 +689,12 @@ def run_self_check(target_dir: Path, python_exe: Path) -> tuple[bool, str]:
         if mod in ("core.version", "app") or rel_py.exists() or rel_pkg.exists():
             modules_to_check.append(mod)
 
-    import_stmt = "import " + ", ".join(modules_to_check)
+    check_parts = ["import " + ", ".join(modules_to_check)]
+    if (target / "core" / "gsas_engine.py").is_file():
+        check_parts.append("import pyarrow")
+        check_parts.append("from core.gsas_engine import load_gsasii_scriptable; load_gsasii_scriptable()")
+    check_script = "; ".join(check_parts)
+
     env = os.environ.copy()
     env["PYTHONPATH"] = str(target)
     env["PYTHONIOENCODING"] = "utf-8"
@@ -701,7 +706,7 @@ def run_self_check(target_dir: Path, python_exe: Path) -> tuple[bool, str]:
                 env["PATH"] = str(lib_bin) + os.pathsep + cur_path
 
     proc = subprocess.run(
-        [str(py), "-c", import_stmt],
+        [str(py), "-c", check_script],
         cwd=str(target),
         env=env,
         capture_output=True,
@@ -829,17 +834,22 @@ def apply_update_from_archive(
                 target,
                 defer_self_bat=defer_self_bat,
             )
-        except Exception as exc:
-            restore_backup(target, backup_dir, defer_self_bat=defer_self_bat)
-            raise UpdateError(f"Ошибка копирования файлов обновления (выполнен откат): {exc}") from exc
-
-        ok, err_log = run_self_check(target, python_exe=python_exe)
-        if not ok:
+            ok, err_log = run_self_check(target, python_exe=python_exe)
+            if not ok:
+                restored_ver = restore_backup(target, backup_dir, defer_self_bat=defer_self_bat)
+                raise UpdateError(
+                    f"Проверка импорта (self-check) после обновления не пройдена — "
+                    f"выполнен автоматический откат к v{restored_ver}.\nДетали:\n{err_log}"
+                )
+        except UpdateError:
+            raise
+        except BaseException as exc:
             restored_ver = restore_backup(target, backup_dir, defer_self_bat=defer_self_bat)
+            if not isinstance(exc, Exception):
+                raise
             raise UpdateError(
-                f"Проверка импорта (self-check) после обновления не пройдена — "
-                f"выполнен автоматический откат к v{restored_ver}.\nДетали:\n{err_log}"
-            )
+                f"Сбой при применении/проверке обновления (выполнен автоматический откат к v{restored_ver}): {exc}"
+            ) from exc
 
     return {
         "old_version": local_ver,
@@ -864,13 +874,14 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Безопасное обновление кода Diffracta (с проверкой SHA256, бэкапом и автооткатом)."
     )
-    parser.add_argument("--check-only", action="store_true", help="Только проверить наличие новой версии.")
+    mode_group = parser.add_mutually_exclusive_group()
+    mode_group.add_argument("--check-only", action="store_true", help="Только проверить наличие новой версии.")
+    mode_group.add_argument("--zip", dest="zip_path", type=str, default=None, help="Путь к локальному архиву обновления (.zip).")
+    mode_group.add_argument("--rollback", action="store_true", help="Откатить код к последнему сохранённому бэкапу.")
     parser.add_argument("--repo", type=str, default=None, help="Репозиторий GitHub в формате owner/repo.")
-    parser.add_argument("--zip", dest="zip_path", type=str, default=None, help="Путь к локальному архиву обновления (.zip).")
     parser.add_argument("--checksums", type=str, default=None, help="Путь к локальному файлу SHA256SUMS.txt.")
     parser.add_argument("--target-dir", type=str, default=str(PROJECT_ROOT), help="Целевая папка установки Diffracta.")
     parser.add_argument("--python", dest="python_exe", type=str, default=sys.executable, help="Интерпретатор Python для self-check.")
-    parser.add_argument("--rollback", action="store_true", help="Откатить код к последнему сохранённому бэкапу.")
     parser.add_argument("--yes", action="store_true", help="Неинтерактивный режим без подтверждения.")
     return parser
 
@@ -886,6 +897,35 @@ def main(argv: Optional[list[str]] = None) -> int:
     python_exe = Path(args.python_exe)
 
     try:
+        # 0. Режим --check-only обрабатывается ДО любых записей/бэкапов/распаковок
+        if args.check_only:
+            local_ver, _ = read_version_metadata(target_dir)
+            resolved_repo = resolve_github_repo(args.repo)
+            if not resolved_repo:
+                print(
+                    "[Diffracta] Репозиторий GitHub для автообновлений не настроен "
+                    "(задайте --repo owner/repo или переменную DIFFRACTA_GITHUB_REPO)."
+                )
+                return 0
+            info_chk: UpdateCheckResult = check_for_updates(
+                repo=resolved_repo,
+                current_version=local_ver,
+                timeout=5.0,
+            )
+            if info_chk.status == "offline":
+                print(f"[Diffracta] Не удалось связаться с GitHub Releases ({info_chk.error_message}).")
+                return 1
+            if info_chk.status == "up_to_date":
+                print(f"[Diffracta] Установлена актуальная версия v{local_ver}.")
+                return 0
+            if info_chk.status == "update_available" and info_chk.latest_version:
+                print(f"[Diffracta] Доступно обновление: v{local_ver} -> v{info_chk.latest_version}")
+                if info_chk.release_url:
+                    print(f"  Релиз: {info_chk.release_url}")
+                return 0
+            print(f"[Diffracta] Статус проверки обновлений: {info_chk.status}.")
+            return 0
+
         # 1. Ручной откат к последнему бэкапу
         if args.rollback:
             restored_ver, backup_used = rollback_latest(target_dir)

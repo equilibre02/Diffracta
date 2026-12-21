@@ -210,7 +210,7 @@ def apply_rollback(step_id: int) -> None:
     sess: RietveldSession = st.session_state["rp_session"]
     try:
         restored = sess.rollback(step_id)
-        if step_id == 0:
+        if step_id == 0 and not sess.has_calculated_results():
             st.session_state["rp_result"] = None
             st.session_state["rp_prev_result"] = None
             st.session_state["rp_issues"] = []
@@ -318,6 +318,7 @@ def render_sidebar(sess: RietveldSession) -> None:
                 target_mode = "lebail" if "Le Bail" in chosen_mode else "rietveld"
                 if target_mode != sess.mode:
                     sess.set_mode(target_mode)
+                    sess.save_state()
                     bump_state_version()
                     st.rerun()
             with col_mode_h:
@@ -466,6 +467,22 @@ def render_sidebar(sess: RietveldSession) -> None:
                     f"Формат: `{sess.diffraction_data.source_format}` · Точек: `{sess.diffraction_data.num_points}`  \n"
                     f"{rad_caption}"
                 )
+                if getattr(sess, "multi_histogram_warning", None):
+                    st.warning(sess.multi_histogram_warning)
+                for irf_warn in getattr(sess, "irf_warnings", []) or []:
+                    st.warning(irf_warn)
+                dd = sess.diffraction_data
+                if (
+                    dd.is_fractional_counts
+                    and dd.source_format not in ("xye", "dat_xye", "dat_gsas_bank")
+                    and dd.noise_variance_ratio is not None
+                    and (dd.noise_variance_ratio < 0.7 or dd.noise_variance_ratio > 1.4)
+                ):
+                    st.warning(
+                        f"Обнаружены дробные интенсивности без столбца ESD (оценка σ²/I ≈ {dd.noise_variance_ratio:.2f} ≠ 1). "
+                        "Вероятно, данные в cps или нормированы — абсолютные GOF/χ² могут быть смещены; "
+                        "при наличии экспортируйте сырые импульсы или файл .xye."
+                    )
 
                 render_label_with_help("Диапазон 2θ (Limits)", "limits")
                 b_lo_raw, b_hi_raw = sess.get_limits_bounds()
@@ -538,9 +555,14 @@ def render_sidebar(sess: RietveldSession) -> None:
                             key=f"bp_sig_v{v}",
                         )
                     if st.button("+ Добавить фоновый пик", key="btn_add_bp", width="stretch"):
-                        sess.add_background_peak(pos=bp_pos, intensity=bp_int, sigma=bp_sig, refine_int=True)
-                        bump_state_version()
-                        st.rerun()
+                        try:
+                            sess.add_background_peak(pos=bp_pos, intensity=bp_int, sigma=bp_sig, refine_int=True)
+                            sess.save_state()
+                            st.session_state["rp_last_error"] = None
+                            bump_state_version()
+                            st.rerun()
+                        except Exception as exc:
+                            st.session_state["rp_last_error"] = (f"Не удалось добавить фоновый пик: {exc}", "")
 
                     for bpk in sess.get_background_peaks():
                         st.caption(f"Пик #{bpk.index + 1}: 2θ = `{bpk.pos:.2f}°`")
@@ -553,9 +575,14 @@ def render_sidebar(sess: RietveldSession) -> None:
                             sess.save_state()
                             mark_model_mutated()
                         if c4.button("×", key=f"bp_del_{bpk.index}_v{v}", help="Удалить фоновый пик"):
-                            sess.remove_background_peak(bpk.index)
-                            bump_state_version()
-                            st.rerun()
+                            try:
+                                sess.remove_background_peak(bpk.index)
+                                sess.save_state()
+                                st.session_state["rp_last_error"] = None
+                                bump_state_version()
+                                st.rerun()
+                            except Exception as exc:
+                                st.session_state["rp_last_error"] = (f"Не удалось удалить фоновый пик: {exc}", "")
 
                 # Расширенные параметры Шага 1: Исключенные области 2theta
                 with st.expander("Расширенные параметры: исключенные области 2θ", expanded=False):
@@ -585,9 +612,14 @@ def render_sidebar(sess: RietveldSession) -> None:
                         if ex_hi <= ex_lo:
                             st.warning("Правая граница интервала должна быть больше левой.")
                         else:
-                            sess.add_excluded_region(ex_lo, ex_hi)
-                            bump_state_version()
-                            st.rerun()
+                            try:
+                                sess.add_excluded_region(ex_lo, ex_hi)
+                                sess.save_state()
+                                st.session_state["rp_last_error"] = None
+                                bump_state_version()
+                                st.rerun()
+                            except Exception as exc:
+                                st.session_state["rp_last_error"] = (f"Не удалось добавить исключённую область: {exc}", "")
 
                     excl_list = sess.get_excluded_regions()
                     if excl_list:
@@ -595,9 +627,14 @@ def render_sidebar(sess: RietveldSession) -> None:
                             c_txt, c_del = st.columns([0.78, 0.22], vertical_alignment="center")
                             c_txt.caption(f"#{idx + 1}: `{r_lo:.2f}° – {r_hi:.2f}°`")
                             if c_del.button("×", key=f"excl_del_{idx}_v{v}", help="Удалить область"):
-                                sess.remove_excluded_region(idx)
-                                bump_state_version()
-                                st.rerun()
+                                try:
+                                    sess.remove_excluded_region(idx)
+                                    sess.save_state()
+                                    st.session_state["rp_last_error"] = None
+                                    bump_state_version()
+                                    st.rerun()
+                                except Exception as exc:
+                                    st.session_state["rp_last_error"] = (f"Не удалось удалить исключённую область: {exc}", "")
                     else:
                         st.caption("Исключенные интервалы не заданы.")
 
@@ -617,13 +654,17 @@ def render_sidebar(sess: RietveldSession) -> None:
                 if up_cifs and st.button("+ Добавить загруженные .cif", key="btn_add_cifs", width="stretch"):
                     uploads_dir = sess.session_dir / "_uploads"
                     collected_warnings: list[str] = []
-                    for cif_f in up_cifs:
-                        saved_cif = _save_uploaded_file(cif_f, uploads_dir)
-                        added_name = sess.add_phase(saved_cif)
-                        collected_warnings.extend(sess.get_phase_warnings(added_name))
-                    st.session_state["rp_phase_warnings"] = collected_warnings
-                    bump_state_version()
-                    st.rerun()
+                    try:
+                        for cif_f in up_cifs:
+                            saved_cif = _save_uploaded_file(cif_f, uploads_dir)
+                            added_name = sess.add_phase(saved_cif)
+                            collected_warnings.extend(sess.get_phase_warnings(added_name))
+                        st.session_state["rp_phase_warnings"] = collected_warnings
+                        st.session_state["rp_last_error"] = None
+                        bump_state_version()
+                        st.rerun()
+                    except Exception as exc:
+                        st.session_state["rp_last_error"] = (f"Ошибка загрузки фазы .cif: {exc}", "")
 
                 phase_names = sess.get_phase_names()
                 active_names = sess.get_phase_names(active_only=True)
@@ -642,13 +683,21 @@ def render_sidebar(sess: RietveldSession) -> None:
                         c_act, c_del = st.columns([0.78, 0.22], vertical_alignment="center")
                         new_act = c_act.checkbox(f"{pname}", value=is_act, key=f"ph_act_{pname}_v{v}")
                         if new_act != is_act:
-                            sess.set_phase_active(pname, new_act)
-                            bump_state_version()
-                            st.rerun()
+                            try:
+                                sess.set_phase_active(pname, new_act)
+                                st.session_state["rp_last_error"] = None
+                                bump_state_version()
+                                st.rerun()
+                            except Exception as exc:
+                                st.session_state["rp_last_error"] = (f"Ошибка переключения фазы «{pname}»: {exc}", "")
                         if c_del.button("×", key=f"ph_del_{pname}_v{v}", help=f"Удалить фазу {pname}"):
-                            sess.remove_phase(pname)
-                            bump_state_version()
-                            st.rerun()
+                            try:
+                                sess.remove_phase(pname)
+                                st.session_state["rp_last_error"] = None
+                                bump_state_version()
+                                st.rerun()
+                            except Exception as exc:
+                                st.session_state["rp_last_error"] = (f"Ошибка удаления фазы «{pname}»: {exc}", "")
 
                     scale_key = "phase_fraction" if len(active_names) >= 2 else "histogram_scale"
                     render_label_with_help("Масштаб / Фазовые доли (Scale)", scale_key)
@@ -679,7 +728,7 @@ def render_sidebar(sess: RietveldSession) -> None:
                     render_label_with_help("Параметры элементарной ячейки (Cell)", "cell")
                     for pname in active_names:
                         ph_snap = snap.phases.get(pname) if snap else None
-                        cur_cell_ref = bool(ph_snap.cell.a.refined) if ph_snap else False
+                        cur_cell_ref = bool(ph_snap.cell.is_refined) if ph_snap else False
                         new_cell_ref = st.checkbox(
                             f"Уточнять ячейку: {pname}",
                             value=cur_cell_ref,
@@ -708,6 +757,21 @@ def render_sidebar(sess: RietveldSession) -> None:
                     cur_zero_ref = bool(snap.zero.refined) if snap else False
                     cur_disp_ref = bool(snap.sample_displacement.refined) if snap else False
                     cur_tr_ref = bool(snap.transparency.refined) if (snap and snap.transparency) else False
+
+                    if snap is not None:
+                        nonzero_fixed: list[str] = []
+                        if not cur_disp_ref and abs(float(snap.sample_displacement.value)) > 1e-6:
+                            nonzero_fixed.append(
+                                f"{snap.sample_displacement_key} = {snap.sample_displacement.value:+.4g}"
+                            )
+                        if not cur_tr_ref and snap.transparency and abs(float(snap.transparency.value)) > 1e-6:
+                            nonzero_fixed.append(f"Transparency = {snap.transparency.value:+.4g}")
+                        if nonzero_fixed:
+                            st.warning(
+                                "Зафиксированные ненулевые поправки образца продолжают смещать пики: "
+                                + ", ".join(nonzero_fixed)
+                                + ". При смене геометрии они обнуляются автоматически."
+                            )
 
                     if chosen_geom == "parallel_beam":
                         render_label_with_help("Нулевой сдвиг (Zero-shift)", "zero_shift")
@@ -1003,20 +1067,24 @@ def render_sidebar(sess: RietveldSession) -> None:
                             width="stretch",
                         ):
                             sess.set_group_uiso_refinement(pname, refine_u=True, coupled=True)
+                            sess.save_state()
                             bump_state_version()
                             st.rerun()
 
                         b1, b2 = st.columns(2, gap="small")
                         if b1.button("U_iso (все)", key=f"sb_u_all_{pname}_v{v}", width="stretch"):
                             sess.set_group_uiso_refinement(pname, refine_u=True)
+                            sess.save_state()
                             bump_state_version()
                             st.rerun()
                         if b2.button("U_iso (тяж.)", key=f"sb_u_heavy_{pname}_v{v}", width="stretch"):
                             sess.set_group_uiso_refinement(pname, refine_u=True, heavy_only=True)
+                            sess.save_state()
                             bump_state_version()
                             st.rerun()
                         if st.button(f"Снять все флаги ({pname})", key=f"sb_u_clear_{pname}_v{v}", width="stretch"):
                             sess.clear_all_atom_refinements(pname)
+                            sess.save_state()
                             bump_state_version()
                             st.rerun()
 
@@ -1066,16 +1134,20 @@ def render_sidebar(sess: RietveldSession) -> None:
                 ):
                     crop = exp_range if (abs(exp_range[0] - lo_lim) > 1e-3 or abs(exp_range[1] - hi_lim) > 1e-3) else None
                     cur_issues = st.session_state.get("rp_issues") or analyze_refinement(cur_res)
-                    st.session_state["rp_export_cache"] = build_export_bundle_artifacts(
-                        session=sess,
-                        result=cur_res,
-                        dpi=int(exp_dpi),
-                        style=exp_style,
-                        two_theta_range=crop,
-                        show_background=exp_show_bkg,
-                        show_metrics_box=exp_show_metrics,
-                        issues=cur_issues,
-                    )
+                    try:
+                        st.session_state["rp_export_cache"] = build_export_bundle_artifacts(
+                            session=sess,
+                            result=cur_res,
+                            dpi=int(exp_dpi),
+                            style=exp_style,
+                            two_theta_range=crop,
+                            show_background=exp_show_bkg,
+                            show_metrics_box=exp_show_metrics,
+                            issues=cur_issues,
+                        )
+                        st.session_state["rp_last_error"] = None
+                    except Exception as exc:
+                        st.session_state["rp_last_error"] = (f"Ошибка подготовки пакета экспорта: {exc}", "")
 
                 cache = None if is_stale else st.session_state.get("rp_export_cache")
                 if cache:
@@ -1222,6 +1294,11 @@ def render_sidebar(sess: RietveldSession) -> None:
             )
         with c_dmp_h:
             render_param_help("damping")
+
+        if sess.gpx is not None and max_cyc != default_cyc:
+            sess.set_max_cycles(max_cyc)
+            sess.save_state()
+            mark_model_mutated()
 
         if sess.gpx is not None and abs(damping_val - cur_damp) > 1e-4:
             sess.set_damping(damping_val)

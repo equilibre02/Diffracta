@@ -79,7 +79,17 @@ def _transform_intensity(values: np.ndarray, intensity_scale: str) -> np.ndarray
     if intensity_scale == "sqrt":
         return np.sqrt(np.maximum(arr, 0.0))
     if intensity_scale == "log":
-        return np.maximum(arr, 1.0)
+        finite_pos = arr[np.isfinite(arr) & (arr > 0.0)]
+        if finite_pos.size == 0:
+            floor = 1.0
+        else:
+            max_pos = float(np.max(finite_pos))
+            min_pos = float(np.min(finite_pos))
+            if max_pos <= 10.0:
+                floor = max(1e-12, min(min_pos * 0.5, max_pos * 1e-6))
+            else:
+                floor = min(1.0, max(1e-12, min_pos * 0.5))
+        return np.maximum(arr, floor)
     return arr
 
 

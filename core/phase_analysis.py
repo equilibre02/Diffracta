@@ -88,8 +88,15 @@ def detect_experimental_peaks(
     min_distance_deg: float = 0.15,
     phase_reflections: Optional[dict[str, list["BraggReflection"]]] = None,
     match_tol_deg: float = 0.25,
+    lambda2: Optional[float] = None,
+    wavelength_ratio: Optional[float] = None,
+    min_rel_fc2: float = 0.005,
 ) -> list[ExperimentalPeak]:
-    """Находит значимые пики эксперимента и сопоставляет их со штрихами Брэгга фаз."""
+    """Находит значимые пики эксперимента и сопоставляет их со штрихами Брэгга фаз.
+
+    Учитывает исключённые области ДО расчёта фона/шума/порогов, поддерживает дублет Kα2
+    и фильтрует рефлексы с пренебрежимо малым Fc² (< min_rel_fc2 * max_Fc²) в режиме Ритвельда.
+    """
     tth = np.asarray(two_theta, dtype=np.float64)
     y = np.asarray(intensity, dtype=np.float64)
     if tth.size != y.size or tth.size < 5 or lambda1 <= 0.0 or not math.isfinite(lambda1):
@@ -104,6 +111,14 @@ def detect_experimental_peaks(
     if tth.size < 5:
         return []
 
+    # 1. Маскируем исключённые области ДО оценки фона, шума и порога max_net (P1-09)
+    excl = [(float(min(a, b)), float(max(a, b))) for a, b in (excluded_regions or [])]
+    allowed_mask = np.ones(tth.size, dtype=bool)
+    for ex_lo, ex_hi in excl:
+        allowed_mask &= ~((tth >= ex_lo) & (tth <= ex_hi))
+    if int(np.sum(allowed_mask)) < 5:
+        return []
+
     diffs = np.diff(tth)
     pos_diffs = diffs[diffs > 0.0]
     if pos_diffs.size == 0:
@@ -112,22 +127,33 @@ def detect_experimental_peaks(
     if step <= 0.0 or not math.isfinite(step):
         return []
 
+    # Для сглаживающих/процентильных фильтров интерполируем исключённые провалы/пики держателя
+    if not np.all(allowed_mask):
+        y_clean = np.interp(tth, tth[allowed_mask], y[allowed_mask])
+    else:
+        y_clean = y
+
     # Устойчивая оценка плавно меняющегося фона (в т.ч. высокий флуоресцентный фон)
     win = max(15, min(int(round(3.0 / step)), max(15, tth.size // 4)))
     if win % 2 == 0:
         win += 1
-    bkg_raw = ndimage.percentile_filter(y, percentile=15, size=win, mode="nearest")
+    bkg_raw = ndimage.percentile_filter(y_clean, percentile=15, size=win, mode="nearest")
     smooth_win = max(5, win // 3)
     if smooth_win % 2 == 0:
         smooth_win += 1
     bkg_local = ndimage.uniform_filter1d(bkg_raw, size=smooth_win, mode="nearest")
-    y_net = y - bkg_local
+    y_net = y_clean - bkg_local
 
-    # Двойная робастная оценка шума: по вторым разностям и по MAD фоновой области
-    d2 = y[2:] - 2.0 * y[1:-1] + y[:-2]
-    sigma_diff = float(np.median(np.abs(d2 - np.median(d2)))) / (0.67448975 * math.sqrt(6.0))
-    bg_cut = np.percentile(y_net, 65)
-    bg_vals = y_net[y_net <= bg_cut]
+    # Двойная робастная оценка шума строго на разрешённых точках
+    tri_ok = allowed_mask[:-2] & allowed_mask[1:-1] & allowed_mask[2:]
+    if np.any(tri_ok):
+        d2 = y[2:][tri_ok] - 2.0 * y[1:-1][tri_ok] + y[:-2][tri_ok]
+        sigma_diff = float(np.median(np.abs(d2 - np.median(d2)))) / (0.67448975 * math.sqrt(6.0))
+    else:
+        sigma_diff = 0.0
+    y_net_allowed = y_net[allowed_mask]
+    bg_cut = np.percentile(y_net_allowed, 65)
+    bg_vals = y_net_allowed[y_net_allowed <= bg_cut]
     sigma_bkg = (
         1.4826 * float(np.median(np.abs(bg_vals - np.median(bg_vals))))
         if bg_vals.size > 0
@@ -136,8 +162,9 @@ def detect_experimental_peaks(
     sigma_noise = max(sigma_diff, sigma_bkg)
 
     # Мягкое сглаживание от одиночных выбросов для поиска вершин при мелком шаге
-    y_search = ndimage.gaussian_filter1d(y_net, sigma=1.0) if step < 0.05 else y_net
-    max_net = float(np.max(y_search))
+    y_search = ndimage.gaussian_filter1d(y_net, sigma=1.0) if step < 0.05 else y_net.copy()
+    y_search[~allowed_mask] = 0.0
+    max_net = float(np.max(y_search[allowed_mask]))
     if max_net <= 0.0 or not math.isfinite(max_net):
         return []
 
@@ -155,16 +182,19 @@ def detect_experimental_peaks(
         return []
 
     refine_half = max(1, int(round(0.04 / step)))
-    excl = list(excluded_regions or [])
     prominences = props.get("prominences", np.zeros(len(peak_indices), dtype=np.float64))
 
     dedup_by_idx: dict[int, tuple[float, float]] = {}
     for raw_idx, prom_val in zip(peak_indices, prominences):
         i0 = max(0, int(raw_idx) - refine_half)
         i1 = min(int(y_net.size), int(raw_idx) + refine_half + 1)
-        best_idx = i0 + int(np.argmax(y_net[i0:i1]))
+        seg_mask = allowed_mask[i0:i1]
+        if not np.any(seg_mask):
+            continue
+        seg_vals = np.where(seg_mask, y_net[i0:i1], -np.inf)
+        best_idx = i0 + int(np.argmax(seg_vals))
         peak_tth = float(tth[best_idx])
-        if any(float(ex_lo) <= peak_tth <= float(ex_hi) for ex_lo, ex_hi in excl):
+        if not allowed_mask[best_idx]:
             continue
         net_val = max(float(y_net[best_idx]), 0.0)
         prev = dedup_by_idx.get(best_idx)
@@ -174,13 +204,58 @@ def detect_experimental_peaks(
     if not dedup_by_idx:
         return []
 
-    # Готовим отсортированные массивы положений рефлексов для быстрого бинарного поиска
+    # Готовим отсортированные массивы положений рефлексов (с фильтром по Fc² и дублетом Kα2)
+    use_ka2 = (
+        lambda2 is not None
+        and math.isfinite(float(lambda2))
+        and float(lambda2) > 0.0
+        and abs(float(lambda2) - float(lambda1)) >= 1e-6
+        and (wavelength_ratio is None or float(wavelength_ratio) > 0.0)
+    )
+    lam_ratio_factor = (float(lambda2) / float(lambda1)) if use_ka2 else 1.0
+
     phase_arrays: dict[str, np.ndarray] = {}
     if phase_reflections:
         for pname, refls in phase_reflections.items():
-            if refls:
-                arr = np.sort(np.asarray([float(r.two_theta) for r in refls], dtype=np.float64))
-                phase_arrays[pname] = arr
+            if not refls:
+                continue
+            fc2_vals = [
+                float(r.f_calc_sq)
+                for r in refls
+                if r.f_calc_sq is not None and math.isfinite(float(r.f_calc_sq))
+            ]
+            if fc2_vals:
+                max_fc2 = max(fc2_vals)
+                if max_fc2 <= 0.0:
+                    continue
+                thresh = max(0.0, float(min_rel_fc2)) * max_fc2
+                kept_refls = [
+                    r
+                    for r in refls
+                    if r.f_calc_sq is not None
+                    and math.isfinite(float(r.f_calc_sq))
+                    and float(r.f_calc_sq) >= thresh
+                ]
+            else:
+                kept_refls = list(refls)
+
+            if not kept_refls:
+                continue
+
+            positions: list[float] = []
+            for r in kept_refls:
+                pos1 = float(r.two_theta)
+                if not math.isfinite(pos1):
+                    continue
+                positions.append(pos1)
+                if use_ka2:
+                    s2 = math.sin(math.radians(pos1 / 2.0)) * lam_ratio_factor
+                    if 0.0 < s2 < 1.0:
+                        pos2 = 2.0 * math.degrees(math.asin(s2))
+                        if math.isfinite(pos2):
+                            positions.append(pos2)
+            if positions:
+                phase_arrays[pname] = np.sort(np.asarray(positions, dtype=np.float64))
 
     max_net_found = max((val[0] for val in dedup_by_idx.values()), default=1.0)
     if max_net_found <= 0.0:
@@ -339,7 +414,14 @@ def analyze_reflection_texture(
     min_nr = min(x.norm_ratio for x in spread_source)
     max_nr = max(x.norm_ratio for x in spread_source)
     spread_factor = float(max_nr / min_nr) if min_nr > 0.0 else 1.0
-    texture_suspected = bool(len(strong_subset) >= 4 and spread_factor > 2.5)
+    # Не объявляем текстуру по единственному выбросу (например, перекрытию 1 линии с примесью):
+    # требуем систематического отклонения >= 2 сильных рефлексов от медианы (>= 1.5x или <= 1/1.5x).
+    deviant_count = sum(
+        1 for x in strong_subset if (x.norm_ratio >= 1.5 or x.norm_ratio <= (1.0 / 1.5))
+    )
+    texture_suspected = bool(
+        len(strong_subset) >= 4 and spread_factor > 2.5 and deviant_count >= 2
+    )
 
     scored = sorted(
         rows,

@@ -20,6 +20,7 @@ import re
 import shutil
 import sys
 import tempfile
+import threading
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -52,6 +53,7 @@ GEOMETRY_OPTIONS: dict[str, str] = {
 EIGHT_PI_SQ: float = 8.0 * math.pi * math.pi
 
 _GSAS_MODULES_CACHE: Optional[tuple[Any, Any]] = None
+_GSAS_LOCK: threading.RLock = threading.RLock()
 
 
 class EngineError(RuntimeError):
@@ -144,6 +146,7 @@ class CellParameters:
     volume: ParamValue
     space_group: str = ""
     crystal_system: str = ""
+    is_refined: bool = False
 
 
 @dataclass
@@ -288,6 +291,10 @@ class RefinementResult:
     instrument_profile_flags: dict[str, bool] = field(default_factory=dict)
     damping: float = 0.0
     qpa_error: Optional[str] = None
+    y_weight: Optional[np.ndarray] = None
+    is_fractional_counts: bool = False
+    noise_variance_ratio: Optional[float] = None
+    has_explicit_esd: bool = False
 
 
 _CYRILLIC_TRANSLIT: dict[str, str] = {
@@ -321,6 +328,99 @@ def is_p1_large_atom_model(space_group: str, n_atoms: int, threshold: int = 50) 
     """Возвращает True для моделей в группе P 1 с > threshold атомных позиций."""
     sg_norm = re.sub(r"\s+", "", str(space_group or "")).upper()
     return sg_norm == "P1" and int(n_atoms) > int(threshold)
+
+
+def _compute_ueq_gradient(cell: dict[str, float]) -> np.ndarray:
+    """Возвращает точный градиент dUeq/d[U11, U22, U33, U12, U13, U23] в метрике ячейки."""
+    alpha = math.radians(float(cell.get("angle_alpha", 90.0)))
+    beta = math.radians(float(cell.get("angle_beta", 90.0)))
+    gamma = math.radians(float(cell.get("angle_gamma", 90.0)))
+
+    if (
+        abs(math.cos(alpha)) < 1e-6
+        and abs(math.cos(beta)) < 1e-6
+        and abs(math.cos(gamma)) < 1e-6
+    ):
+        return np.array([1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0, 0.0, 0.0, 0.0], dtype=np.float64)
+
+    a = float(cell.get("length_a", 1.0))
+    b = float(cell.get("length_b", 1.0))
+    c = float(cell.get("length_c", 1.0))
+    ca, cb, cg = math.cos(alpha), math.cos(beta), math.cos(gamma)
+    g_mat = np.array(
+        [
+            [a * a, a * b * cg, a * c * cb],
+            [a * b * cg, b * b, b * c * ca],
+            [a * c * cb, b * c * ca, c * c],
+        ],
+        dtype=np.float64,
+    )
+    g_inv = np.linalg.inv(g_mat)
+    a_star = np.sqrt(np.diag(g_inv))
+    return np.array(
+        [
+            (a_star[0] * a_star[0] * g_mat[0, 0]) / 3.0,
+            (a_star[1] * a_star[1] * g_mat[1, 1]) / 3.0,
+            (a_star[2] * a_star[2] * g_mat[2, 2]) / 3.0,
+            (2.0 * a_star[0] * a_star[1] * g_mat[0, 1]) / 3.0,
+            (2.0 * a_star[0] * a_star[2] * g_mat[0, 2]) / 3.0,
+            (2.0 * a_star[1] * a_star[2] * g_mat[1, 2]) / 3.0,
+        ],
+        dtype=np.float64,
+    )
+
+
+def compute_ueq_esd_from_covariance(
+    cell: dict[str, float],
+    u_var_names: list[str],
+    vary_list: list[str],
+    cov_matrix: Optional[np.ndarray],
+    dep_var_names: Optional[set[str]] = None,
+) -> Optional[float]:
+    """Вычисляет строгое s.u.(Ueq) = sqrt(J * C * J^T) по полной ковариационной матрице Uij.
+
+    Если ковариационная матрица отсутствует или часть ненулевых компонент Uij является
+    зависимыми переменными без полной ковариации в cov_matrix, возвращает None (без подмены).
+    """
+    if cov_matrix is None or cov_matrix.ndim != 2 or not vary_list or len(u_var_names) < 6:
+        return None
+    n_cov = min(len(vary_list), cov_matrix.shape[0], cov_matrix.shape[1])
+    if n_cov <= 0:
+        return None
+
+    try:
+        grad = _compute_ueq_gradient(cell)
+    except Exception:
+        return None
+
+    idx_map = {name: idx for idx, name in enumerate(vary_list[:n_cov])}
+    dep_set = dep_var_names or set()
+    active_grad: list[float] = []
+    active_indices: list[int] = []
+
+    for comp_idx in range(6):
+        vname = u_var_names[comp_idx]
+        g_val = float(grad[comp_idx])
+        if abs(g_val) <= 1e-12:
+            continue
+        if vname in idx_map:
+            active_grad.append(g_val)
+            active_indices.append(idx_map[vname])
+        elif vname in dep_set:
+            # Зависимая (симметрийно/ограничением связанная) компонента без явной ковариации в cov_matrix
+            return None
+
+    if not active_indices:
+        return None
+
+    j_vec = np.asarray(active_grad, dtype=np.float64)
+    c_sub = cov_matrix[np.ix_(active_indices, active_indices)]
+    if not np.all(np.isfinite(c_sub)):
+        return None
+    var_ueq = float(j_vec @ c_sub @ j_vec)
+    if not math.isfinite(var_ueq) or var_ueq < 0.0:
+        return None
+    return math.sqrt(var_ueq)
 
 
 def _compute_ueq(u_aniso: list[float], cell: dict[str, float]) -> float:
@@ -400,10 +500,13 @@ class RietveldSession:
         self.diffraction_data: Optional[DiffractionData] = None
         self.inst_conversion: Optional[IRFConversionResult] = None
         self.instprm_path: Optional[Path] = None
+        self.irf_warnings: list[str] = []
+        self.multi_histogram_warning: Optional[str] = None
 
         self._mode: str = "rietveld"  # "rietveld" или "lebail"
         self._refine_scale: bool = True
         self._damping: float = 0.0
+        self._needs_new_lebail_reset: bool = False
         self._step_counter: int = 0
         self._history: list[CheckpointRecord] = []
 
@@ -431,6 +534,7 @@ class RietveldSession:
             "Reverse Seq": False,
             "newLeBail": False,
             "damping": 0.0,
+            "DiffractaRefineScale": True,
         }
 
     def _get_controls_data(self) -> dict[str, Any]:
@@ -465,6 +569,15 @@ class RietveldSession:
         self.hist = hists[0]
         ctrl = self._get_controls_data()
         self._damping = float(ctrl.get("damping", max(0.0, 1.0 - float(ctrl.get("shift factor", 1.0)))))
+        if "DiffractaRefineScale" in ctrl:
+            self._refine_scale = bool(ctrl["DiffractaRefineScale"])
+        else:
+            scale_hist_flag = bool(self.hist.SampleParameters.get("Scale", [1.0, True])[1])
+            scale_hap_flag = any(
+                bool(p.data.get("Histograms", {}).get(self.hist.name, {}).get("Scale", [1.0, False])[1])
+                for p in self._hist_phases()
+            )
+            self._refine_scale = bool(scale_hist_flag or scale_hap_flag)
 
     def _ensure_project_healthy(self) -> None:
         """Проверяет целостность gpx (защита от 0-байтового файла после прерывания потока)."""
@@ -529,18 +642,19 @@ class RietveldSession:
 
     def _safe_save_gpx(self) -> None:
         """Атомарно сохраняет project.gpx (через временный файл + os.replace)."""
-        self._ensure_project_healthy()
-        ctrl = self._get_controls_data()
-        ctrl["LastSavedAs"] = str(self.gpx_path.resolve())
-        self.gpx.filename = str(self.gpx_path.resolve())
+        with _GSAS_LOCK:
+            self._ensure_project_healthy()
+            ctrl = self._get_controls_data()
+            ctrl["LastSavedAs"] = str(self.gpx_path.resolve())
+            self.gpx.filename = str(self.gpx_path.resolve())
 
-        tmp_path = self.session_dir / "project.tmp.gpx"
-        self._g2sc.SaveDictToProjFile(self.gpx.data, self.gpx.names, str(tmp_path))
-        if tmp_path.exists() and tmp_path.stat().st_size > 0:
-            os.replace(tmp_path, self.gpx_path)
-        else:
-            self.gpx.save()
-        self._invalidate_gsas_gpx_index()
+            tmp_path = self.session_dir / "project.tmp.gpx"
+            self._g2sc.SaveDictToProjFile(self.gpx.data, self.gpx.names, str(tmp_path))
+            if tmp_path.exists() and tmp_path.stat().st_size > 0:
+                os.replace(tmp_path, self.gpx_path)
+            else:
+                self.gpx.save()
+            self._invalidate_gsas_gpx_index()
 
     def save_state(self) -> None:
         """Публичный метод атомарного сохранения текущего состояния проекта .gpx на диск."""
@@ -639,156 +753,165 @@ class RietveldSession:
         """
         data_file = Path(data_path)
         stage_dir = Path(tempfile.mkdtemp(prefix="diffracta_stage_load_"))
-        try:
-            new_data = load_and_convert_diffraction_data(
-                data_file,
-                workspace_dir=stage_dir,
-            )
-            assert new_data.converted_path is not None
-
-            if radiation_override is not None and radiation_override.lambda1 is not None:
-                is_mono_ovr = bool(
-                    radiation_override.monochromatic
-                    or radiation_override.lambda2 is None
-                    or float(radiation_override.lambda2) <= 0.0
-                    or abs(float(radiation_override.lambda2) - float(radiation_override.lambda1)) < 1e-6
+        with _GSAS_LOCK:
+            try:
+                new_data = load_and_convert_diffraction_data(
+                    data_file,
+                    workspace_dir=stage_dir,
                 )
-                effective_rad = RadiationMetadata(
-                    lambda1=float(radiation_override.lambda1),
-                    lambda2=None if is_mono_ovr else float(radiation_override.lambda2),
-                    lambdam=radiation_override.lambdam,
-                    ratio=(
-                        None
-                        if is_mono_ovr
-                        else (
-                            float(radiation_override.ratio)
-                            if radiation_override.ratio is not None
-                            else 0.5
-                        )
-                    ),
-                    monochromatic=is_mono_ovr,
-                )
-                new_data.radiation = effective_rad
-            else:
-                effective_rad = new_data.radiation
+                assert new_data.converted_path is not None
 
-            new_inst_conversion: Optional[IRFConversionResult] = None
-            if instprm_path is not None:
-                src_inst = Path(instprm_path)
-                if not src_inst.exists():
-                    raise FileNotFoundError(f"Файл .instprm не найден: {src_inst}")
-                staged_inst = stage_dir / src_inst.name
-                shutil.copy2(src_inst, staged_inst)
                 if radiation_override is not None and radiation_override.lambda1 is not None:
-                    self._apply_radiation_override_to_instprm(staged_inst, effective_rad)
-            elif irf_path is not None:
-                new_inst_conversion = convert_irf_to_instprm(
-                    irf_path=Path(irf_path),
-                    workspace_dir=stage_dir,
-                    radiation_override=effective_rad,
+                    is_mono_ovr = bool(
+                        radiation_override.monochromatic
+                        or radiation_override.lambda2 is None
+                        or float(radiation_override.lambda2) <= 0.0
+                        or abs(float(radiation_override.lambda2) - float(radiation_override.lambda1)) < 1e-6
+                    )
+                    effective_rad = RadiationMetadata(
+                        lambda1=float(radiation_override.lambda1),
+                        lambda2=None if is_mono_ovr else float(radiation_override.lambda2),
+                        lambdam=radiation_override.lambdam,
+                        ratio=(
+                            None
+                            if is_mono_ovr
+                            else (
+                                float(radiation_override.ratio)
+                                if radiation_override.ratio is not None
+                                else 0.5
+                            )
+                        ),
+                        monochromatic=is_mono_ovr,
+                    )
+                    new_data.radiation = effective_rad
+                else:
+                    effective_rad = new_data.radiation
+
+                data_range = (new_data.two_theta_min, new_data.two_theta_max)
+                new_inst_conversion: Optional[IRFConversionResult] = None
+                new_irf_warnings: list[str] = []
+                if instprm_path is not None:
+                    src_inst = Path(instprm_path)
+                    if not src_inst.exists():
+                        raise FileNotFoundError(f"Файл .instprm не найден: {src_inst}")
+                    staged_inst = stage_dir / src_inst.name
+                    shutil.copy2(src_inst, staged_inst)
+                    if radiation_override is not None and radiation_override.lambda1 is not None:
+                        self._apply_radiation_override_to_instprm(staged_inst, effective_rad)
+                elif irf_path is not None:
+                    new_inst_conversion = convert_irf_to_instprm(
+                        irf_path=Path(irf_path),
+                        workspace_dir=stage_dir,
+                        radiation_override=effective_rad,
+                        data_two_theta_range=data_range,
+                    )
+                    staged_inst = new_inst_conversion.output_path
+                    new_irf_warnings = list(new_inst_conversion.warnings)
+                else:
+                    default_prm = create_default_instprm(
+                        workspace_dir=stage_dir,
+                        instruments_dir=DEFAULT_INSTRUMENTS_DIR,
+                        radiation_override=effective_rad,
+                        use_instruments_dir=use_default_irf,
+                    )
+                    assert default_prm.output_path is not None
+                    staged_inst = default_prm.output_path
+
+                staged_gpx_path = stage_dir / "project.gpx"
+                new_gpx = self._g2sc.G2Project(newgpx=str(staged_gpx_path))
+                new_hist = new_gpx.add_powder_histogram(
+                    datafile=str(new_data.converted_path),
+                    iparams=str(staged_inst),
                 )
-                staged_inst = new_inst_conversion.output_path
-            else:
-                default_prm = create_default_instprm(
-                    workspace_dir=stage_dir,
-                    instruments_dir=DEFAULT_INSTRUMENTS_DIR,
-                    radiation_override=effective_rad,
-                    use_instruments_dir=use_default_irf,
-                )
-                assert default_prm.output_path is not None
-                staged_inst = default_prm.output_path
 
-            staged_gpx_path = stage_dir / "project.gpx"
-            new_gpx = self._g2sc.G2Project(newgpx=str(staged_gpx_path))
-            new_hist = new_gpx.add_powder_histogram(
-                datafile=str(new_data.converted_path),
-                iparams=str(staged_inst),
-            )
+                # Синхронизируем метаданные излучения с тем, что реально загрузил GSAS-II
+                actual_rad = self._read_radiation_from_hist(new_hist)
+                if actual_rad.get("lambda1") is not None:
+                    new_data.radiation = RadiationMetadata(
+                        lambda1=actual_rad.get("lambda1"),
+                        lambda2=actual_rad.get("lambda2"),
+                        lambdam=new_data.radiation.lambdam,
+                        ratio=actual_rad.get("ratio"),
+                        monochromatic=(actual_rad.get("lambda2") is None),
+                    )
 
-            # Синхронизируем метаданные излучения с тем, что реально загрузил GSAS-II
-            actual_rad = self._read_radiation_from_hist(new_hist)
-            if actual_rad.get("lambda1") is not None:
-                new_data.radiation = RadiationMetadata(
-                    lambda1=actual_rad.get("lambda1"),
-                    lambda2=actual_rad.get("lambda2"),
-                    lambdam=new_data.radiation.lambdam,
-                    ratio=actual_rad.get("ratio"),
-                    monochromatic=(actual_rad.get("lambda2") is None),
-                )
+                if int(max_cycles) < 1:
+                    raise ValueError("Число циклов уточнения должно быть >= 1.")
+                ctrl = new_gpx.data.setdefault("Controls", {}).setdefault("data", {})
+                ctrl["max cyc"] = int(max_cycles)
+                ctrl["DiffractaGeometry"] = "parallel_beam"
+                ctrl["damping"] = 0.0
+                ctrl["shift factor"] = 1.0
+                ctrl["Marquardt"] = -3.0
+                ctrl["DiffractaRefineScale"] = True
 
-            if int(max_cycles) < 1:
-                raise ValueError("Число циклов уточнения должно быть >= 1.")
-            ctrl = new_gpx.data.setdefault("Controls", {}).setdefault("data", {})
-            ctrl["max cyc"] = int(max_cycles)
-            ctrl["DiffractaGeometry"] = "parallel_beam"
-            ctrl["damping"] = 0.0
-            ctrl["shift factor"] = 1.0
-            ctrl["Marquardt"] = -3.0
-
-            # По умолчанию для ДРОН-8Т (зеркало Гёбеля): Sample displacement и Transparency выключены
-            for dk in ("Shift", "DisplaceX"):
-                if dk in new_hist.SampleParameters:
-                    new_hist.SampleParameters[dk][1] = False
-            if "Transparency" in new_hist.SampleParameters:
-                new_hist.SampleParameters["Transparency"][1] = False
-            if "Zero" in new_hist.InstrumentParameters:
-                new_hist.InstrumentParameters["Zero"][2] = False
-            new_hist.set_refinements(
-                {
-                    "Background": {
-                        "type": "chebyschev-1",
-                        "no. coeffs": 6,
-                        "refine": True,
+                # По умолчанию для ДРОН-8Т (зеркало Гёбеля): Sample displacement и Transparency выключены
+                for dk in ("Shift", "DisplaceX"):
+                    if dk in new_hist.SampleParameters:
+                        new_hist.SampleParameters[dk][1] = False
+                if "Transparency" in new_hist.SampleParameters:
+                    new_hist.SampleParameters["Transparency"][1] = False
+                if "Zero" in new_hist.InstrumentParameters:
+                    new_hist.InstrumentParameters["Zero"][2] = False
+                new_hist.set_refinements(
+                    {
+                        "Background": {
+                            "type": "chebyschev-1",
+                            "no. coeffs": 6,
+                            "refine": True,
+                        }
                     }
-                }
-            )
-            baseline = float(np.percentile(new_data.intensity, 10))
-            if np.isfinite(baseline) and baseline > 0.0:
-                new_hist.Background[0][3] = baseline
+                )
+                baseline = float(np.percentile(new_data.intensity, 10))
+                if np.isfinite(baseline) and baseline > 0.0:
+                    new_hist.Background[0][3] = baseline
 
-            # Все проверки и инициализация GSAS-II прошли — атомарно фиксируем файлы и состояние сессии
-            self.session_dir.mkdir(parents=True, exist_ok=True)
-            self.history_dir.mkdir(parents=True, exist_ok=True)
+                # Все проверки и инициализация GSAS-II прошли — атомарно фиксируем файлы и состояние сессии
+                self.session_dir.mkdir(parents=True, exist_ok=True)
+                self.history_dir.mkdir(parents=True, exist_ok=True)
 
-            final_xye_path = self.session_dir / new_data.converted_path.name
-            shutil.copy2(new_data.converted_path, final_xye_path)
-            new_data.converted_path = final_xye_path
+                final_xye_path = self.session_dir / new_data.converted_path.name
+                shutil.copy2(new_data.converted_path, final_xye_path)
+                new_data.converted_path = final_xye_path
 
-            final_inst_path = self.session_dir / staged_inst.name
-            shutil.copy2(staged_inst, final_inst_path)
-            if new_inst_conversion is not None:
-                new_inst_conversion.output_path = final_inst_path
-                new_inst_conversion.instprm.output_path = final_inst_path
+                final_inst_path = self.session_dir / staged_inst.name
+                shutil.copy2(staged_inst, final_inst_path)
+                if new_inst_conversion is not None:
+                    new_inst_conversion.output_path = final_inst_path
+                    new_inst_conversion.instprm.output_path = final_inst_path
 
-            ctrl["LastSavedAs"] = str(self.gpx_path.resolve())
-            new_gpx.filename = str(self.gpx_path.resolve())
-            tmp_gpx_path = self.session_dir / "project.tmp.gpx"
-            self._g2sc.SaveDictToProjFile(new_gpx.data, new_gpx.names, str(tmp_gpx_path))
-            if not (tmp_gpx_path.exists() and tmp_gpx_path.stat().st_size > 0):
-                raise EngineError("Не удалось сохранить инициализированный файл проекта project.gpx.")
-            os.replace(tmp_gpx_path, self.gpx_path)
-            self._invalidate_gsas_gpx_index()
+                ctrl["LastSavedAs"] = str(self.gpx_path.resolve())
+                new_gpx.filename = str(self.gpx_path.resolve())
+                tmp_gpx_path = self.session_dir / "project.tmp.gpx"
+                self._g2sc.SaveDictToProjFile(new_gpx.data, new_gpx.names, str(tmp_gpx_path))
+                if not (tmp_gpx_path.exists() and tmp_gpx_path.stat().st_size > 0):
+                    raise EngineError("Не удалось сохранить инициализированный файл проекта project.gpx.")
+                os.replace(tmp_gpx_path, self.gpx_path)
+                self._invalidate_gsas_gpx_index()
 
-            for old_bak in self.history_dir.glob("*.gpx"):
-                old_bak.unlink(missing_ok=True)
-            if self.history_meta_path.exists():
-                self.history_meta_path.unlink(missing_ok=True)
+                for old_bak in self.history_dir.glob("*.gpx"):
+                    old_bak.unlink(missing_ok=True)
+                if self.history_meta_path.exists():
+                    self.history_meta_path.unlink(missing_ok=True)
 
-            self.diffraction_data = new_data
-            self.instprm_path = final_inst_path
-            self.inst_conversion = new_inst_conversion
-            self.gpx = new_gpx
-            self.hist = new_hist
-            self._damping = 0.0
-            self._mode = "rietveld"
-            self._refine_scale = True
-            self._step_counter = 0
-            self._history = []
-            self._record_checkpoint(description="Инициализация проекта (исходные данные)")
+                self.diffraction_data = new_data
+                self.instprm_path = final_inst_path
+                self.inst_conversion = new_inst_conversion
+                self.irf_warnings = new_irf_warnings
+                self.multi_histogram_warning = None
+                self.gpx = new_gpx
+                self.hist = new_hist
+                self._damping = 0.0
+                self._mode = "rietveld"
+                self._refine_scale = True
+                self._needs_new_lebail_reset = False
+                self._step_counter = 0
+                self._history = []
+                self._record_checkpoint(description="Инициализация проекта (исходные данные)")
 
-            return self.diffraction_data
-        finally:
-            shutil.rmtree(stage_dir, ignore_errors=True)
+                return self.diffraction_data
+            finally:
+                shutil.rmtree(stage_dir, ignore_errors=True)
 
     def _reconstruct_diffraction_data_from_hist(
         self,
@@ -800,7 +923,7 @@ class RietveldSession:
         try:
             yw = np.asarray(np.ma.getdata(self.hist.getdata("Yweight")), dtype=np.float64)
             with np.errstate(divide="ignore", invalid="ignore"):
-                esd_arr = np.where(yw > 0.0, 1.0 / np.sqrt(yw), np.sqrt(np.maximum(y_arr, 1.0)))
+                esd_arr = np.where(yw > 0.0, 1.0 / np.sqrt(yw), np.nan)
         except Exception:
             esd_arr = np.sqrt(np.maximum(y_arr, 1.0))
 
@@ -843,175 +966,191 @@ class RietveldSession:
         if not src.exists() or src.stat().st_size == 0:
             raise FileNotFoundError(f"Файл проекта .gpx не найден или пуст: {src}")
 
-        # 1. Staging-валидация нового .gpx до любых деструктивных действий
-        stage_dir = Path(tempfile.mkdtemp(prefix="diffracta_stage_gpx_"))
-        try:
-            staged_gpx = stage_dir / "project.gpx"
-            shutil.copy2(src, staged_gpx)
-            # Быстрая структурная проверка pickle-потока GPX до вызова GSAS-II IndexGPX
-            # (защищает от зависания GSASIIstrIO.IndexGPX на повреждённых файлах)
-            from GSASII import GSASIIfiles as G2fil
-
-            found_blocks = 0
-            has_pwdr = False
-            with staged_gpx.open("rb") as fp:
-                while True:
-                    pos_before = fp.tell()
-                    try:
-                        block = G2fil.GPXpickleLoad(fp)
-                    except EOFError:
-                        break
-                    except Exception as exc:
-                        raise EngineError(
-                            f"Файл {src.name} повреждён или не является корректным проектом GSAS-II (.gpx): {exc}"
-                        ) from exc
-                    if fp.tell() <= pos_before:
-                        raise EngineError(f"Повреждённая структура потока в файле {src.name}.")
-                    if not isinstance(block, list) or not block or not isinstance(block[0], list) or not block[0]:
-                        raise EngineError(f"Некорректный формат блока #{found_blocks + 1} в файле {src.name}.")
-                    top_key = str(block[0][0])
-                    if top_key.startswith("PWDR"):
-                        has_pwdr = True
-                    found_blocks += 1
-                    if found_blocks > 5000:
-                        raise EngineError(f"Слишком много блоков в файле {src.name}.")
-            if found_blocks == 0 or not has_pwdr:
-                raise EngineError(
-                    f"В файле проекта {src.name} отсутствуют корректные порошковые гистограммы GSAS-II."
-                )
-
-            self._invalidate_gsas_gpx_index()
-            staged_proj = self._g2sc.G2Project(gpxfile=str(staged_gpx))
-            staged_hists = staged_proj.histograms()
-            if not staged_hists:
-                raise EngineError(f"В файле проекта {src.name} отсутствуют порошковые гистограммы.")
-            staged_hist = staged_hists[0]
-            x_probe = np.asarray(np.ma.getdata(staged_hist.getdata("X")), dtype=np.float64)
-            y_probe = np.asarray(np.ma.getdata(staged_hist.getdata("Yobs")), dtype=np.float64)
-            if x_probe.size == 0 or y_probe.size == 0 or x_probe.size != y_probe.size:
-                raise EngineError(f"Порошковая гистограмма в {src.name} пуста или повреждена.")
-        finally:
-            self._invalidate_gsas_gpx_index()
-            shutil.rmtree(stage_dir, ignore_errors=True)
-
-        # 2. Файл валиден — коммитим в рабочую папку сессии
-        self.session_dir.mkdir(parents=True, exist_ok=True)
-        self.history_dir.mkdir(parents=True, exist_ok=True)
-        self.history_meta_path = self.history_dir / "history_meta.json"
-
-        src_resolved = src.resolve()
-        dst_resolved = self.gpx_path.resolve()
-        if src_resolved != dst_resolved:
-            if copy_into_session:
-                tmp_dst = self.session_dir / "project.tmp.gpx"
-                shutil.copy2(src, tmp_dst)
-                os.replace(tmp_dst, self.gpx_path)
-                for old_bak in self.history_dir.glob("*.gpx"):
-                    old_bak.unlink(missing_ok=True)
-                if self.history_meta_path.exists():
-                    self.history_meta_path.unlink(missing_ok=True)
-            else:
-                self.gpx_path = src
-
-        self._invalidate_gsas_gpx_index()
-        self.gpx = self._g2sc.G2Project(gpxfile=str(self.gpx_path))
-        hists = self.gpx.histograms()
-        if not hists:
-            raise EngineError(f"В файле проекта {src.name} отсутствуют порошковые гистограммы.")
-        self.hist = hists[0]
-        ctrl = self._get_controls_data()
-
-        self._damping = float(ctrl.get("damping", max(0.0, 1.0 - float(ctrl.get("shift factor", 1.0)))))
-        if not (0.0 <= self._damping <= 0.9):
-            self._damping = 0.0
-
-        any_lebail = any(
-            p.data.get("Histograms", {}).get(self.hist.name, {}).get("LeBail", False)
-            for p in self.gpx.phases()
-        )
-        self._mode = "lebail" if any_lebail else "rietveld"
-
-        scale_hist_flag = bool(self.hist.SampleParameters.get("Scale", [1.0, True])[1])
-        scale_hap_flag = any(
-            bool(p.data.get("Histograms", {}).get(self.hist.name, {}).get("Scale", [1.0, False])[1])
-            for p in self.gpx.phases()
-        )
-        self._refine_scale = bool(scale_hist_flag or scale_hap_flag)
-
-        sample_hint: Optional[str] = None
-        records: list[CheckpointRecord] = []
-        seen_ids: set[int] = set()
-
-        if self.history_meta_path.exists():
+        with _GSAS_LOCK:
+            # 1. Staging-валидация нового .gpx до любых деструктивных действий
+            stage_dir = Path(tempfile.mkdtemp(prefix="diffracta_stage_gpx_"))
             try:
-                meta = json.loads(self.history_meta_path.read_text(encoding="utf-8"))
-                sample_hint = meta.get("sample_name") or None
-                for raw_rec in meta.get("records", []):
-                    sid = int(raw_rec["step_id"])
-                    bak_name = str(raw_rec.get("backup_file", f"step_{sid:03d}.gpx"))
-                    bak_path = self.history_dir / bak_name
-                    if bak_path.exists() and bak_path.stat().st_size > 0:
-                        records.append(
-                            CheckpointRecord(
-                                step_id=sid,
-                                description=str(raw_rec.get("description", f"Шаг {sid}")),
-                                gpx_backup_path=bak_path,
-                                timestamp=str(raw_rec.get("timestamp", "")),
-                                rwp=raw_rec.get("rwp"),
-                                gof=raw_rec.get("gof"),
-                                varied_params=list(raw_rec.get("varied_params", [])),
-                            )
-                        )
-                        seen_ids.add(sid)
-            except Exception:
-                records = []
-                seen_ids = set()
+                staged_gpx = stage_dir / "project.gpx"
+                shutil.copy2(src, staged_gpx)
+                # Быстрая структурная проверка pickle-потока GPX до вызова GSAS-II IndexGPX
+                # (защищает от зависания GSASIIstrIO.IndexGPX на повреждённых файлах)
+                from GSASII import GSASIIfiles as G2fil
 
-        for step_file in sorted(self.history_dir.glob("step_*.gpx")):
-            if step_file.stat().st_size == 0:
-                continue
-            m = re.match(r"^step_(\d+)\.gpx$", step_file.name)
-            if not m:
-                continue
-            sid = int(m.group(1))
-            if sid in seen_ids:
-                continue
-            records.append(
-                CheckpointRecord(
-                    step_id=sid,
-                    description="Начальное состояние" if sid == 0 else f"Восстановленный шаг {sid}",
-                    gpx_backup_path=step_file,
-                    timestamp=datetime.fromtimestamp(step_file.stat().st_mtime).strftime("%Y-%m-%d %H:%M:%S"),
+                found_blocks = 0
+                has_pwdr = False
+                with staged_gpx.open("rb") as fp:
+                    while True:
+                        pos_before = fp.tell()
+                        try:
+                            block = G2fil.GPXpickleLoad(fp)
+                        except EOFError:
+                            break
+                        except Exception as exc:
+                            raise EngineError(
+                                f"Файл {src.name} повреждён или не является корректным проектом GSAS-II (.gpx): {exc}"
+                            ) from exc
+                        if fp.tell() <= pos_before:
+                            raise EngineError(f"Повреждённая структура потока в файле {src.name}.")
+                        if not isinstance(block, list) or not block or not isinstance(block[0], list) or not block[0]:
+                            raise EngineError(f"Некорректный формат блока #{found_blocks + 1} в файле {src.name}.")
+                        top_key = str(block[0][0])
+                        if top_key.startswith("PWDR"):
+                            has_pwdr = True
+                        found_blocks += 1
+                        if found_blocks > 5000:
+                            raise EngineError(f"Слишком много блоков в файле {src.name}.")
+                if found_blocks == 0 or not has_pwdr:
+                    raise EngineError(
+                        f"В файле проекта {src.name} отсутствуют корректные порошковые гистограммы GSAS-II."
+                    )
+
+                self._invalidate_gsas_gpx_index()
+                staged_proj = self._g2sc.G2Project(gpxfile=str(staged_gpx))
+                staged_hists = staged_proj.histograms()
+                if not staged_hists:
+                    raise EngineError(f"В файле проекта {src.name} отсутствуют порошковые гистограммы.")
+                staged_hist = staged_hists[0]
+                x_probe = np.asarray(np.ma.getdata(staged_hist.getdata("X")), dtype=np.float64)
+                y_probe = np.asarray(np.ma.getdata(staged_hist.getdata("Yobs")), dtype=np.float64)
+                if x_probe.size == 0 or y_probe.size == 0 or x_probe.size != y_probe.size:
+                    raise EngineError(f"Порошковая гистограмма в {src.name} пуста или повреждена.")
+            finally:
+                self._invalidate_gsas_gpx_index()
+                shutil.rmtree(stage_dir, ignore_errors=True)
+
+            # 2. Файл валиден — коммитим в рабочую папку сессии
+            self.session_dir.mkdir(parents=True, exist_ok=True)
+            self.history_dir.mkdir(parents=True, exist_ok=True)
+            self.history_meta_path = self.history_dir / "history_meta.json"
+
+            src_resolved = src.resolve()
+            dst_resolved = self.gpx_path.resolve()
+            if src_resolved != dst_resolved:
+                if copy_into_session:
+                    tmp_dst = self.session_dir / "project.tmp.gpx"
+                    shutil.copy2(src, tmp_dst)
+                    os.replace(tmp_dst, self.gpx_path)
+                    for old_bak in self.history_dir.glob("*.gpx"):
+                        old_bak.unlink(missing_ok=True)
+                    if self.history_meta_path.exists():
+                        self.history_meta_path.unlink(missing_ok=True)
+                else:
+                    self.gpx_path = src
+
+            self._invalidate_gsas_gpx_index()
+            self.gpx = self._g2sc.G2Project(gpxfile=str(self.gpx_path))
+            hists = self.gpx.histograms()
+            if not hists:
+                raise EngineError(f"В файле проекта {src.name} отсутствуют порошковые гистограммы.")
+            self.hist = hists[0]
+            if len(hists) > 1:
+                self.multi_histogram_warning = (
+                    f"В загруженном проекте .gpx обнаружено {len(hists)} гистограмм; "
+                    f"активна первая («{self.hist.name}»). Фазы, не связанные с ней, "
+                    "и остальные гистограммы игнорируются."
                 )
+            else:
+                self.multi_histogram_warning = None
+            self.irf_warnings = []
+            self._needs_new_lebail_reset = False
+
+            ctrl = self._get_controls_data()
+
+            self._damping = float(ctrl.get("damping", max(0.0, 1.0 - float(ctrl.get("shift factor", 1.0)))))
+            if not (0.0 <= self._damping <= 0.9):
+                self._damping = 0.0
+
+            hist_phases = self._hist_phases()
+            any_lebail = any(
+                p.data.get("Histograms", {}).get(self.hist.name, {}).get("LeBail", False)
+                for p in hist_phases
             )
-            seen_ids.add(sid)
+            self._mode = "lebail" if any_lebail else "rietveld"
 
-        records.sort(key=lambda r: r.step_id)
-        self._history = records
-        self._step_counter = (max(r.step_id for r in records) + 1) if records else 0
-        self.diffraction_data = self._reconstruct_diffraction_data_from_hist(sample_name_hint=sample_hint)
+            if "DiffractaRefineScale" in ctrl:
+                self._refine_scale = bool(ctrl["DiffractaRefineScale"])
+            else:
+                scale_hist_flag = bool(self.hist.SampleParameters.get("Scale", [1.0, True])[1])
+                scale_hap_flag = any(
+                    bool(p.data.get("Histograms", {}).get(self.hist.name, {}).get("Scale", [1.0, False])[1])
+                    for p in hist_phases
+                )
+                self._refine_scale = bool(scale_hist_flag or scale_hap_flag)
 
-        residuals = self.hist.residuals or {}
-        rvals = self.gpx.data.get("Covariance", {}).get("data", {}).get("Rvals", {})
-        has_calc = bool(("wR" in residuals) or rvals)
+            sample_hint: Optional[str] = None
+            records: list[CheckpointRecord] = []
+            seen_ids: set[int] = set()
 
-        if not self._history:
-            rwp_init = float(rvals.get("Rwp", residuals.get("wR"))) if has_calc and ("Rwp" in rvals or "wR" in residuals) else None
-            gof_init = float(rvals["GOF"]) if ("GOF" in rvals and rvals["GOF"] is not None) else None
-            self._record_checkpoint(
-                description="Загруженный проект .gpx",
-                rwp=rwp_init,
-                gof=gof_init,
+            if self.history_meta_path.exists():
+                try:
+                    meta = json.loads(self.history_meta_path.read_text(encoding="utf-8"))
+                    sample_hint = meta.get("sample_name") or None
+                    for raw_rec in meta.get("records", []):
+                        sid = int(raw_rec["step_id"])
+                        bak_name = str(raw_rec.get("backup_file", f"step_{sid:03d}.gpx"))
+                        bak_path = self.history_dir / bak_name
+                        if bak_path.exists() and bak_path.stat().st_size > 0:
+                            records.append(
+                                CheckpointRecord(
+                                    step_id=sid,
+                                    description=str(raw_rec.get("description", f"Шаг {sid}")),
+                                    gpx_backup_path=bak_path,
+                                    timestamp=str(raw_rec.get("timestamp", "")),
+                                    rwp=raw_rec.get("rwp"),
+                                    gof=raw_rec.get("gof"),
+                                    varied_params=list(raw_rec.get("varied_params", [])),
+                                )
+                            )
+                            seen_ids.add(sid)
+                except Exception:
+                    records = []
+                    seen_ids = set()
+
+            for step_file in sorted(self.history_dir.glob("step_*.gpx")):
+                if step_file.stat().st_size == 0:
+                    continue
+                m = re.match(r"^step_(\d+)\.gpx$", step_file.name)
+                if not m:
+                    continue
+                sid = int(m.group(1))
+                if sid in seen_ids:
+                    continue
+                records.append(
+                    CheckpointRecord(
+                        step_id=sid,
+                        description="Начальное состояние" if sid == 0 else f"Восстановленный шаг {sid}",
+                        gpx_backup_path=step_file,
+                        timestamp=datetime.fromtimestamp(step_file.stat().st_mtime).strftime("%Y-%m-%d %H:%M:%S"),
+                    )
+                )
+                seen_ids.add(sid)
+
+            records.sort(key=lambda r: r.step_id)
+            self._history = records
+            self._step_counter = (max(r.step_id for r in records) + 1) if records else 0
+            self.diffraction_data = self._reconstruct_diffraction_data_from_hist(sample_name_hint=sample_hint)
+
+            residuals = self.hist.residuals or {}
+            rvals = self.gpx.data.get("Covariance", {}).get("data", {}).get("Rvals", {})
+            has_calc = bool(("wR" in residuals) or rvals)
+
+            if not self._history:
+                rwp_init = float(rvals.get("Rwp", residuals.get("wR"))) if has_calc and ("Rwp" in rvals or "wR" in residuals) else None
+                gof_init = float(rvals["GOF"]) if ("GOF" in rvals and rvals["GOF"] is not None) else None
+                self._record_checkpoint(
+                    description="Загруженный проект .gpx",
+                    rwp=rwp_init,
+                    gof=gof_init,
+                )
+
+            if not has_calc:
+                return None
+
+            last_rec = self._history[-1]
+            return self.get_results(
+                step_id=last_rec.step_id,
+                description=last_rec.description,
             )
-
-        if not has_calc:
-            return None
-
-        last_rec = self._history[-1]
-        return self.get_results(
-            step_id=last_rec.step_id,
-            description=last_rec.description,
-        )
 
     def load_existing_session(self, session_name: Optional[str] = None) -> Optional[RefinementResult]:
         """Открывает ранее сохраненную сессию из workspace/<session_name>/project.gpx."""
@@ -1093,19 +1232,40 @@ class RietveldSession:
             )
         return warnings_out
 
+    def has_calculated_results(self) -> bool:
+        """Возвращает True, если в текущем .gpx есть рассчитанные метрики/ковариация."""
+        if self.gpx is None or self.hist is None:
+            return False
+        residuals = self.hist.residuals or {}
+        rvals = self.gpx.data.get("Covariance", {}).get("data", {}).get("Rvals", {})
+        return bool(("wR" in residuals) or rvals)
+
     # ------------------------------------------------------------------
     # Управление фазами (многофазность)
     # ------------------------------------------------------------------
+    def _phase_has_current_hist(self, phase: Any) -> bool:
+        """Проверяет, связана ли фаза с активной гистограммой self.hist."""
+        if self.hist is None:
+            return False
+        hists_dict = phase.data.get("Histograms", {})
+        return isinstance(hists_dict, dict) and self.hist.name in hists_dict
+
+    def _hist_phases(self) -> list[Any]:
+        """Возвращает фазы проекта, связанные с текущей гистограммой self.hist."""
+        if self.gpx is None or self.hist is None:
+            return []
+        return [p for p in self.gpx.phases() if self._phase_has_current_hist(p)]
+
     def _get_phase(self, phase_name: str) -> Any:
         self._require_project()
-        for p in self.gpx.phases():
+        for p in self._hist_phases():
             if p.name == phase_name:
                 return p
-        raise EngineError(f"Фаза {phase_name!r} не найдена в проекте. Доступны: {self.get_phase_names()}")
+        raise EngineError(f"Фаза {phase_name!r} не найдена в текущей гистограмме. Доступны: {self.get_phase_names()}")
 
     def _resolve_target_phases(self, phase_name: Optional[str]) -> list[Any]:
         self._require_project()
-        phases = self.gpx.phases()
+        phases = self._hist_phases()
         if not phases:
             raise EngineError("В проекте еще нет ни одной кристаллической фазы. Добавьте .cif через add_phase().")
         if phase_name is None:
@@ -1113,10 +1273,10 @@ class RietveldSession:
         return [self._get_phase(phase_name)]
 
     def get_phase_names(self, active_only: bool = False) -> list[str]:
-        """Возвращает список имен фаз в проекте."""
+        """Возвращает список имен фаз, связанных с текущей гистограммой."""
         self._require_project()
         names: list[str] = []
-        for p in self.gpx.phases():
+        for p in self._hist_phases():
             if active_only:
                 hap = p.data.get("Histograms", {}).get(self.hist.name, {})
                 if not hap.get("Use", True):
@@ -1131,26 +1291,40 @@ class RietveldSession:
         if not cif_file.exists():
             raise FileNotFoundError(f"Файл структуры .cif не найден: {cif_file}")
 
-        existing = set(self.get_phase_names())
-        base_name = (name or cif_file.stem).strip() or "Phase"
-        phase_name = base_name
-        suffix = 2
-        while phase_name in existing:
-            phase_name = f"{base_name}_{suffix}"
-            suffix += 1
+        with _GSAS_LOCK:
+            existing = {p.name for p in self.gpx.phases()}
+            base_name = (name or cif_file.stem).strip() or "Phase"
+            phase_name = base_name
+            suffix = 2
+            while phase_name in existing:
+                phase_name = f"{base_name}_{suffix}"
+                suffix += 1
 
-        phase = self.gpx.add_phase(
-            phasefile=str(cif_file),
-            phasename=phase_name,
-            histograms=[self.hist],
-            fmthint="CIF",
-        )
-        # Синхронизируем режим LeBail для новой фазы и политику масштабирования
-        phase.set_refinements({"LeBail": (self._mode == "lebail")})
-        self._enforce_scale_policy()
-        self._safe_save_gpx()
-        self._sync_initial_checkpoint()
-        return str(phase.name)
+            pre_backup = self.session_dir / "_pre_add_phase.gpx"
+            self._safe_save_gpx()
+            shutil.copy2(self.gpx_path, pre_backup)
+            try:
+                phase = self.gpx.add_phase(
+                    phasefile=str(cif_file),
+                    phasename=phase_name,
+                    histograms=[self.hist],
+                    fmthint="CIF",
+                )
+                # Синхронизируем режим LeBail для новой фазы и политику масштабирования
+                phase.set_refinements({"LeBail": (self._mode == "lebail")})
+                self._enforce_scale_policy()
+                self._safe_save_gpx()
+                self._sync_initial_checkpoint()
+                return str(phase.name)
+            except BaseException:
+                if pre_backup.exists() and pre_backup.stat().st_size > 0:
+                    try:
+                        self._restore_from_backup_file(pre_backup)
+                    except Exception:
+                        pass
+                raise
+            finally:
+                pre_backup.unlink(missing_ok=True)
 
     def remove_phase(self, phase_name: str) -> None:
         """Удаляет фазу из проекта и корректно переиндексирует оставшиеся фазы."""
@@ -1200,7 +1374,7 @@ class RietveldSession:
         if self.gpx is None or self.hist is None:
             return
 
-        phases = self.gpx.phases()
+        phases = self._hist_phases()
         active_phases = [
             p
             for p in phases
@@ -1234,13 +1408,14 @@ class RietveldSession:
         """Включает или выключает уточнение масштабных факторов с соблюдением политики многофазности."""
         self._require_project()
         self._refine_scale = bool(refine)
+        self._get_controls_data()["DiffractaRefineScale"] = self._refine_scale
         self._enforce_scale_policy()
 
     def get_scale_flags(self) -> dict[str, Any]:
         """Возвращает текущее состояние флагов Histogram Scale и HAP Scale по фазам."""
         self._require_project()
         hap_flags = {}
-        for p in self.gpx.phases():
+        for p in self._hist_phases():
             hap = p.data.get("Histograms", {}).get(self.hist.name, {})
             hap_flags[p.name] = bool(hap.get("Scale", [1.0, False])[1])
         return {
@@ -1261,17 +1436,23 @@ class RietveldSession:
         if phase_names is None and normalized == self._mode:
             return
 
+        prev_mode = self._mode
         self._mode = normalized
         is_lebail = normalized == "lebail"
         targets = (
             [self._get_phase(n) for n in phase_names]
             if phase_names is not None
-            else list(self.gpx.phases())
+            else self._hist_phases()
         )
         for p in targets:
             if is_lebail:
                 self.clear_phase_uiso_constraints(p.name)
             p.set_refinements({"LeBail": is_lebail})
+
+        if is_lebail and (prev_mode != "lebail" or phase_names is not None):
+            self._needs_new_lebail_reset = True
+        elif not is_lebail:
+            self._needs_new_lebail_reset = False
 
         self._enforce_scale_policy()
 
@@ -1293,8 +1474,11 @@ class RietveldSession:
         cur_hi = float(self.hist.Limits("upper"))
         if abs(cur_lo - lo) <= 1e-6 and abs(cur_hi - hi) <= 1e-6:
             return
+        widened = (lo < cur_lo - 1e-6) or (hi > cur_hi + 1e-6)
         self.hist.Limits("lower", lo)
         self.hist.Limits("upper", hi)
+        if widened and self._mode == "lebail":
+            self._needs_new_lebail_reset = True
 
     def get_limits_bounds(self) -> tuple[float, float]:
         """Возвращает полный исходный диапазон 2theta (min, max) загруженной гистограммы."""
@@ -1476,11 +1660,13 @@ class RietveldSession:
             return "bragg_brentano"
         return "parallel_beam"
 
-    def set_sample_geometry(self, geometry: str) -> None:
+    def set_sample_geometry(self, geometry: str, reset_inactive_values: bool = True) -> None:
         """Задает геометрию дифрактометра и синхронизирует SampleParameters['Type'] в GSAS-II.
 
         Принимает ключи ('parallel_beam', 'bragg_brentano', 'debye_scherrer'),
         русские подписи из GEOMETRY_OPTIONS или строки GSAS-II ('Bragg-Brentano', 'Debye-Scherrer').
+        При `reset_inactive_values=True` обнуляет неактивные для новой геометрии поправки
+        (`Shift`/`DisplaceX`/`Transparency`), чтобы они не смещали пики в зафиксированном виде.
         """
         self._require_project()
         raw = str(geometry).strip()
@@ -1502,29 +1688,48 @@ class RietveldSession:
         sp = self.hist.SampleParameters
         ctrl = self._get_controls_data()
         expected_gsas_type = "Debye-Scherrer" if target == "debye_scherrer" else "Bragg-Brentano"
-        if ctrl.get("DiffractaGeometry") == target and str(sp.get("Type", "")) == expected_gsas_type:
+
+        inactive_keys: tuple[str, ...]
+        if target == "parallel_beam":
+            inactive_keys = ("Shift", "DisplaceX", "Transparency")
+        elif target == "bragg_brentano":
+            inactive_keys = ("DisplaceX",)
+        else:
+            inactive_keys = ("Shift", "Transparency")
+
+        has_nonzero_inactive = reset_inactive_values and any(
+            k in sp and (bool(sp[k][1]) or abs(float(sp[k][0])) > 1e-12)
+            for k in inactive_keys
+        )
+        if (
+            ctrl.get("DiffractaGeometry") == target
+            and str(sp.get("Type", "")) == expected_gsas_type
+            and not has_nonzero_inactive
+        ):
             return
 
         sp["Type"] = expected_gsas_type
         if target == "parallel_beam":
-            if "Shift" in sp:
-                sp["Shift"][1] = False
-            if "DisplaceX" in sp:
-                sp["DisplaceX"][1] = False
-            if "Transparency" in sp:
-                sp["Transparency"][1] = False
+            for k in ("Shift", "DisplaceX", "Transparency"):
+                if k in sp:
+                    sp[k][1] = False
+                    if reset_inactive_values:
+                        sp[k][0] = 0.0
         elif target == "bragg_brentano":
             if "DisplaceX" in sp:
                 sp["DisplaceX"][1] = False
+                if reset_inactive_values:
+                    sp["DisplaceX"][0] = 0.0
             if "Shift" not in sp:
                 sp["Shift"] = [0.0, False]
             if "Transparency" not in sp:
                 sp["Transparency"] = [0.0, False]
         elif target == "debye_scherrer":
-            if "Shift" in sp:
-                sp["Shift"][1] = False
-            if "Transparency" in sp:
-                sp["Transparency"][1] = False
+            for k in ("Shift", "Transparency"):
+                if k in sp:
+                    sp[k][1] = False
+                    if reset_inactive_values:
+                        sp[k][0] = 0.0
             if "DisplaceX" not in sp:
                 sp["DisplaceX"] = [0.0, False]
 
@@ -1738,12 +1943,51 @@ class RietveldSession:
                     return True
         return False
 
+    def _atom_in_uiso_constraint(self, phase: Any, atom_idx: int, atom: Any) -> bool:
+        """Проверяет, входит ли конкретный атом в активное ограничение Equiv на AUiso."""
+        phase_constrs = self.gpx.data.get("Constraints", {}).get("data", {}).get("Phase", [])
+        if not isinstance(phase_constrs, list) or not phase_constrs:
+            return False
+        target_ran_id = phase.ranId
+        expected_var = f"{int(phase.id)}::AUiso:{int(atom_idx)}"
+        atom_ran_id = None
+        try:
+            atom_ran_id = atom.data[-1]
+        except Exception:
+            atom_ran_id = None
+
+        for constr in phase_constrs:
+            if not (isinstance(constr, list) and len(constr) >= 4 and constr[-1] == "e"):
+                continue
+            terms = [t for t in constr[:-3] if isinstance(t, list) and len(t) == 2]
+            if not terms:
+                continue
+            for _, var_obj in terms:
+                if getattr(var_obj, "name", "") != "AUiso":
+                    continue
+                if getattr(var_obj, "phase", None) != target_ran_id:
+                    continue
+                if (atom_ran_id is not None and getattr(var_obj, "atom", None) == atom_ran_id) or (
+                    str(var_obj) == expected_var
+                ):
+                    return True
+        return False
+
     def get_atoms(self, phase_name: Optional[str] = None) -> list[AtomInfo]:
         """Возвращает таблицу атомов фазы (label, element, x, y, z, frac, Uiso, Biso, ESD, флаги)."""
         phases = self._resolve_target_phases(phase_name)
         phase = phases[0]
-        _, var_sigs, _, _, _ = self._extract_covariance_dicts()
-        return self._extract_phase_atoms(phase, var_sigs, phase.get_cell())
+        _, var_sigs, vary_list, cov_matrix, _ = self._extract_covariance_dicts()
+        cov_block = self.gpx.data.get("Covariance", {}).get("data", {})
+        dep_var_names = set((cov_block.get("depSigDict") or {}).keys())
+        return self._extract_phase_atoms(
+            phase,
+            var_sigs,
+            phase.get_cell(),
+            vary_list=vary_list,
+            cov_matrix=cov_matrix,
+            dep_var_names=dep_var_names,
+        )
 
     def set_atom_refinement(
         self,
@@ -1752,14 +1996,24 @@ class RietveldSession:
         refine_xyz: bool = False,
         refine_u: bool = False,
         refine_frac: bool = False,
+        convert_aniso_to_iso: bool = True,
     ) -> None:
         """Устанавливает флаги уточнения ('X', 'U', 'F') для конкретного атома фазы."""
         phase = self._get_phase(phase_name)
-        atom = phase.atom(atom_label)
+        atom_idx = -1
+        atom = None
+        for idx, cand in enumerate(phase.atoms()):
+            if str(cand.label) == str(atom_label):
+                atom_idx = idx
+                atom = cand
+                break
         if atom is None:
             raise EngineError(f"Атом {atom_label!r} не найден в фазе {phase_name!r}.")
 
-        if not refine_u and self.has_coupled_uiso_constraint(phase_name):
+        if refine_u and convert_aniso_to_iso and str(atom.adp_flag) == "A":
+            self._ensure_atom_isotropic(atom, phase.get_cell())
+
+        if not refine_u and self._atom_in_uiso_constraint(phase, atom_idx, atom):
             self.clear_phase_uiso_constraints(phase_name)
 
         flags = ""
@@ -1861,10 +2115,12 @@ class RietveldSession:
                 for rec in self._history
             ],
         }
-        self.history_meta_path.write_text(
+        tmp_meta_path = self.history_dir / "history_meta.tmp.json"
+        tmp_meta_path.write_text(
             json.dumps(payload, ensure_ascii=False, indent=2),
             encoding="utf-8",
         )
+        os.replace(tmp_meta_path, self.history_meta_path)
 
     def _record_checkpoint(
         self,
@@ -1912,9 +2168,10 @@ class RietveldSession:
         # Синхронизируем внутренний режим с восстановленным проектом
         any_lebail = any(
             p.data.get("Histograms", {}).get(self.hist.name, {}).get("LeBail", False)
-            for p in self.gpx.phases()
+            for p in self._hist_phases()
         )
         self._mode = "lebail" if any_lebail else "rietveld"
+        self._needs_new_lebail_reset = False
 
         # Обрезаем историю после точки отката (удаляем будущие бэкапы)
         kept: list[CheckpointRecord] = []
@@ -1937,34 +2194,37 @@ class RietveldSession:
     # Запуск уточнения (GSAS-II)
     # ------------------------------------------------------------------
     def _needs_lebail_init(self) -> bool:
-        """Проверяет, есть ли активные фазы в режиме Le Bail без инициализированного RefList."""
+        """Проверяет, есть ли активные фазы в режиме Le Bail без инициализированного RefList или после смены режима/диапазона."""
         refl_lists = self.hist.data.get("Reflection Lists", {})
-        for p in self.gpx.phases():
+        has_active_lebail = False
+        for p in self._hist_phases():
             hap = p.data.get("Histograms", {}).get(self.hist.name, {})
             if hap.get("Use", True) and hap.get("LeBail", False):
+                has_active_lebail = True
                 rl = refl_lists.get(p.name, {}).get("RefList")
                 if rl is None or len(rl) == 0:
                     return True
-        return False
+        return bool(has_active_lebail and self._needs_new_lebail_reset)
 
     def extract_lebail_intensities(self, cycles: int = 10, reset_reflist: bool = False) -> str:
         """Выполняет циклы извлечения интенсивностей Le Bail (GSASIIstrMain.DoLeBail)."""
         self._require_project()
-        ctrl = self._get_controls_data()
-        if reset_reflist:
-            ctrl["newLeBail"] = True
-        self._safe_save_gpx()
-        self.gpx.index_ids()
+        with _GSAS_LOCK:
+            ctrl = self._get_controls_data()
+            if reset_reflist:
+                ctrl["newLeBail"] = True
+            self._safe_save_gpx()
+            self.gpx.index_ids()
 
-        buf = io.StringIO()
-        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
-            ok, info = self._g2strmain.DoLeBail(str(self.gpx_path), cycles=int(cycles))
-        log_text = buf.getvalue()
-        if not ok:
-            raise RefinementError(f"Ошибка извлечения интенсивностей Le Bail: {info}", gsas_log=log_text)
-        self.gpx.reload()
-        self._get_controls_data()
-        return log_text
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+                ok, info = self._g2strmain.DoLeBail(str(self.gpx_path), cycles=int(cycles))
+            log_text = buf.getvalue()
+            if not ok:
+                raise RefinementError(f"Ошибка извлечения интенсивностей Le Bail: {info}", gsas_log=log_text)
+            self.gpx.reload()
+            self._get_controls_data()
+            return log_text
 
     def run_refinement(
         self,
@@ -1979,102 +2239,117 @@ class RietveldSession:
         if not self.get_phase_names(active_only=True):
             raise EngineError("Нет ни одной активной фазы для уточнения.")
 
-        if max_cycles is not None:
-            self.set_max_cycles(max_cycles)
-        if damping is not None:
-            self.set_damping(damping)
-        else:
-            # Переприменяем текущее демпфирование (GSAS-II сбрасывает Marquardt после цикла)
-            self.set_damping(self._damping)
+        with _GSAS_LOCK:
+            if max_cycles is not None:
+                self.set_max_cycles(max_cycles)
+            if damping is not None:
+                self.set_damping(damping)
+            else:
+                # Переприменяем текущее демпфирование (GSAS-II сбрасывает Marquardt после цикла)
+                self.set_damping(self._damping)
 
-        # Строго соблюдаем политику Scale vs Phase Fraction перед каждым запуском
-        self._enforce_scale_policy()
+            # Строго соблюдаем политику Scale vs Phase Fraction перед каждым запуском
+            self._enforce_scale_policy()
 
-        # Сохраняем защитный бэкап текущего .gpx непосредственно перед do_refinements()
-        pre_backup = self.history_dir / f"pre_step_{self._step_counter:03d}.gpx"
-        self._safe_save_gpx()
-        shutil.copy2(self.gpx_path, pre_backup)
+            # Сохраняем защитный бэкап текущего .gpx и снимок истории непосредственно перед do_refinements()
+            prev_history = list(self._history)
+            prev_step_counter = int(self._step_counter)
+            target_step_gpx = self.history_dir / f"step_{prev_step_counter:03d}.gpx"
+            pre_backup = self.history_dir / f"pre_step_{prev_step_counter:03d}.gpx"
+            self._safe_save_gpx()
+            shutil.copy2(self.gpx_path, pre_backup)
 
-        combined_log_parts: list[str] = []
-        try:
-            # Если включен Le Bail, но RefList еще пуст — инициализируем и извлекаем Fobs
-            lebail_initialized = False
-            if self._mode == "lebail" and self._needs_lebail_init():
-                combined_log_parts.append(
-                    self.extract_lebail_intensities(cycles=lebail_init_cycles, reset_reflist=True)
-                )
-                lebail_initialized = True
+            combined_log_parts: list[str] = []
+            try:
+                # Если включен Le Bail, но RefList еще пуст или требуется сброс — инициализируем и извлекаем Fobs
+                lebail_initialized = False
+                if self._mode == "lebail" and self._needs_lebail_init():
+                    combined_log_parts.append(
+                        self.extract_lebail_intensities(cycles=lebail_init_cycles, reset_reflist=True)
+                    )
+                    self._needs_new_lebail_reset = False
+                    lebail_initialized = True
 
-            # Выполняем основной прогон GSASIIscriptable
-            buf = io.StringIO()
-            with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
-                self.gpx.do_refinements([{}])
-            run_log = buf.getvalue()
-            combined_log_parts.append(run_log)
-
-            self._check_gsas_log_for_failure(run_log)
-
-            # После первичной инициализации Le Bail делаем еще один проход извлечения Fobs + уточнения,
-            # чтобы фон, ячейка и извлеченные интенсивности пришли в взаимное согласие
-            if lebail_initialized:
-                combined_log_parts.append(
-                    self.extract_lebail_intensities(cycles=lebail_init_cycles, reset_reflist=False)
-                )
-                buf2 = io.StringIO()
-                with contextlib.redirect_stdout(buf2), contextlib.redirect_stderr(buf2):
+                # Выполняем основной прогон GSASIIscriptable
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
                     self.gpx.do_refinements([{}])
-                run_log2 = buf2.getvalue()
-                combined_log_parts.append(run_log2)
-                self._check_gsas_log_for_failure(run_log2)
+                run_log = buf.getvalue()
+                combined_log_parts.append(run_log)
 
-            # Проверяем целостность файла и структуры проекта после прогона GSAS-II
-            if (
-                not self.gpx_path.exists()
-                or self.gpx_path.stat().st_size == 0
-                or "Controls" not in self.gpx.data
-                or not self.gpx.histograms()
-            ):
-                raise RefinementError(
-                    "После завершения шага файл проекта .gpx оказался неполным; состояние восстановлено из бэкапа.",
-                    gsas_log="\n".join(combined_log_parts),
+                self._check_gsas_log_for_failure(run_log)
+
+                # После первичной инициализации Le Bail делаем еще один проход извлечения Fobs + уточнения,
+                # чтобы фон, ячейка и извлеченные интенсивности пришли в взаимное согласие
+                if lebail_initialized:
+                    combined_log_parts.append(
+                        self.extract_lebail_intensities(cycles=lebail_init_cycles, reset_reflist=False)
+                    )
+                    buf2 = io.StringIO()
+                    with contextlib.redirect_stdout(buf2), contextlib.redirect_stderr(buf2):
+                        self.gpx.do_refinements([{}])
+                    run_log2 = buf2.getvalue()
+                    combined_log_parts.append(run_log2)
+                    self._check_gsas_log_for_failure(run_log2)
+
+                # Проверяем целостность файла и структуры проекта после прогона GSAS-II
+                if (
+                    not self.gpx_path.exists()
+                    or self.gpx_path.stat().st_size == 0
+                    or "Controls" not in self.gpx.data
+                    or not self.gpx.histograms()
+                ):
+                    raise RefinementError(
+                        "После завершения шага файл проекта .gpx оказался неполным; состояние восстановлено из бэкапа.",
+                        gsas_log="\n".join(combined_log_parts),
+                    )
+                self.hist = self.gpx.histogram(0)
+                # Сохраняем пользовательский коэффициент демпфирования (GSAS-II сбрасывает Marquardt на -3)
+                ctrl = self._get_controls_data()
+                ctrl["damping"] = self._damping
+                ctrl["DiffractaRefineScale"] = self._refine_scale
+
+                full_log = "\n".join(part for part in combined_log_parts if part)
+                result = self.get_results(
+                    step_id=self._step_counter,
+                    description=description,
+                    correlation_threshold=correlation_threshold,
+                    gsas_log=full_log,
                 )
-            self.hist = self.gpx.histogram(0)
-            # Сохраняем пользовательский коэффициент демпфирования (GSAS-II сбрасывает Marquardt на -3)
-            self._get_controls_data()["damping"] = self._damping
 
-        except BaseException as exc:
-            # Защита от любых исключений, включая прерывание потока Streamlit (StopException),
-            # чтобы project.gpx никогда не оставался 0-байтовым или без секции Controls
-            if pre_backup.exists() and pre_backup.stat().st_size > 0:
+                # Записываем шаг в историю (сохраняет step_XXX.gpx и history_meta.json атомарно)
+                self._record_checkpoint(
+                    description=description,
+                    rwp=result.metrics.rwp,
+                    gof=result.metrics.gof,
+                    varied_params=list(result.all_refined_params.keys()),
+                )
+                return result
+
+            except BaseException as exc:
+                # Защита от любых исключений (включая StopException, OSError при записи истории и сбой get_results),
+                # чтобы project.gpx и history/ оставались строго консистентными
+                self._history = prev_history
+                self._step_counter = prev_step_counter
+                if target_step_gpx.exists():
+                    target_step_gpx.unlink(missing_ok=True)
+                if pre_backup.exists() and pre_backup.stat().st_size > 0:
+                    try:
+                        self._restore_from_backup_file(pre_backup)
+                    except Exception:
+                        pass
                 try:
-                    self._restore_from_backup_file(pre_backup)
+                    self._save_history_meta()
                 except Exception:
                     pass
-            if not isinstance(exc, Exception):
-                raise
-            if isinstance(exc, RefinementError):
-                raise
-            raise RefinementError(
-                f"Сбой уточнения GSAS-II на шаге '{description}': {exc}",
-                gsas_log="\n".join(combined_log_parts),
-            ) from exc
-
-        full_log = "\n".join(part for part in combined_log_parts if part)
-        result = self.get_results(
-            step_id=self._step_counter,
-            description=description,
-            correlation_threshold=correlation_threshold,
-            gsas_log=full_log,
-        )
-
-        # Записываем шаг в историю (сохраняет step_XXX.gpx)
-        self._record_checkpoint(
-            description=description,
-            rwp=result.metrics.rwp,
-            gof=result.metrics.gof,
-            varied_params=list(result.all_refined_params.keys()),
-        )
-        return result
+                if not isinstance(exc, Exception):
+                    raise
+                if isinstance(exc, RefinementError):
+                    raise
+                raise RefinementError(
+                    f"Сбой уточнения GSAS-II на шаге '{description}': {exc}",
+                    gsas_log="\n".join(combined_log_parts),
+                ) from exc
 
     @staticmethod
     def _check_gsas_log_for_failure(log_text: str) -> None:
@@ -2159,6 +2434,9 @@ class RietveldSession:
         phase: Any,
         var_sigs: dict[str, float],
         cell_dict: Optional[dict[str, float]] = None,
+        vary_list: Optional[list[str]] = None,
+        cov_matrix: Optional[np.ndarray] = None,
+        dep_var_names: Optional[set[str]] = None,
     ) -> list[AtomInfo]:
         cell = cell_dict or phase.get_cell()
         p_id = phase.id
@@ -2176,15 +2454,22 @@ class RietveldSession:
 
             pfx = f"{p_id}::"
             u_iso_esd = var_sigs.get(f"{pfx}AUiso:{atom_idx}", var_sigs.get(f"{pfx}A{atom_idx}:Uiso"))
-            if u_iso_esd is None and adp_flag == "A":
-                diag_esds = [
-                    var_sigs.get(f"{pfx}AU11:{atom_idx}"),
-                    var_sigs.get(f"{pfx}AU22:{atom_idx}"),
-                    var_sigs.get(f"{pfx}AU33:{atom_idx}"),
+            if u_iso_esd is None and adp_flag == "A" and vary_list and cov_matrix is not None:
+                u_var_names = [
+                    f"{pfx}AU11:{atom_idx}",
+                    f"{pfx}AU22:{atom_idx}",
+                    f"{pfx}AU33:{atom_idx}",
+                    f"{pfx}AU12:{atom_idx}",
+                    f"{pfx}AU13:{atom_idx}",
+                    f"{pfx}AU23:{atom_idx}",
                 ]
-                valid_esds = [float(v) for v in diag_esds if v is not None and math.isfinite(float(v))]
-                if len(valid_esds) == 3:
-                    u_iso_esd = math.sqrt(sum(v * v for v in valid_esds)) / 3.0
+                u_iso_esd = compute_ueq_esd_from_covariance(
+                    cell=cell,
+                    u_var_names=u_var_names,
+                    vary_list=vary_list,
+                    cov_matrix=cov_matrix,
+                    dep_var_names=dep_var_names,
+                )
 
             atoms_out.append(
                 AtomInfo(
@@ -2291,7 +2576,7 @@ class RietveldSession:
         dmin = float(lam1) / (2.0 * math.sin(math.radians(tth_max_eff / 2.0)))
 
         out: dict[str, list[BraggReflection]] = {}
-        for phase in self.gpx.phases():
+        for phase in self._hist_phases():
             hap = phase.data.get("Histograms", {}).get(self.hist.name, {})
             if active_only and not hap.get("Use", True):
                 continue
@@ -2476,6 +2761,10 @@ class RietveldSession:
         y_obs_all = np.asarray(np.ma.getdata(self.hist.getdata("Yobs")), dtype=np.float64)
         y_calc_all = np.asarray(np.ma.getdata(self.hist.getdata("Ycalc")), dtype=np.float64)
         y_bkg_all = np.asarray(np.ma.getdata(self.hist.getdata("Background")), dtype=np.float64)
+        try:
+            y_weight_all = np.asarray(np.ma.getdata(self.hist.getdata("Yweight")), dtype=np.float64)
+        except Exception:
+            y_weight_all = None
 
         mask = (x_all >= lo) & (x_all <= hi)
         two_theta = x_all[mask]
@@ -2483,14 +2772,28 @@ class RietveldSession:
         y_calc = y_calc_all[mask]
         y_bkg = y_bkg_all[mask]
         y_diff = y_obs - y_calc
+        y_weight = y_weight_all[mask] if (y_weight_all is not None and y_weight_all.size == x_all.size) else None
 
         var_vals, var_sigs, vary_list, cov_matrix, rvals = self._extract_covariance_dicts()
+        cov_block = self.gpx.data.get("Covariance", {}).get("data", {})
+        dep_var_names = set((cov_block.get("depSigDict") or {}).keys())
         residuals = self.hist.residuals or {}
 
         rwp = rvals.get("Rwp", residuals.get("wR"))
         rp = residuals.get("R")
-        rexp = residuals.get("wRmin")
         gof = rvals.get("GOF")
+        rexp_raw = residuals.get("wRmin")
+        if (
+            len(self.gpx.histograms()) == 1
+            and rwp is not None
+            and gof is not None
+            and math.isfinite(float(rwp))
+            and math.isfinite(float(gof))
+            and float(gof) > 0.0
+        ):
+            rexp: Optional[float] = float(rwp) / float(gof)
+        else:
+            rexp = float(rexp_raw) if (rexp_raw is not None and math.isfinite(float(rexp_raw))) else None
         chi2 = (float(gof) ** 2) if gof is not None else None
         chisq_total = rvals.get("chisq")
 
@@ -2571,7 +2874,7 @@ class RietveldSession:
             var_name=scale_var,
         )
 
-        all_phases = list(self.gpx.phases())
+        all_phases = self._hist_phases()
         active_phases = [
             p
             for p in all_phases
@@ -2594,16 +2897,41 @@ class RietveldSession:
             sp_grp = str(sg_data.get("SpGrp", ""))
             laue = str(sg_data.get("SGLaue", ""))
 
+            esds_dict = cell_esds if isinstance(cell_esds, dict) else {}
+            has_any_cell_esd = any(
+                esds_dict.get(k) is not None
+                and math.isfinite(float(esds_dict[k]))
+                and float(esds_dict[k]) > 0.0
+                for k in ("length_a", "length_b", "length_c", "angle_alpha", "angle_beta", "angle_gamma", "volume")
+            )
+
+            def _cell_pv(key: str, fixed_angle_if_no_cov: bool = False) -> ParamValue:
+                val = float(cell_vals[key])
+                if not cell_refined:
+                    return ParamValue(val, None, False)
+                raw_esd = esds_dict.get(key)
+                if has_any_cell_esd:
+                    if raw_esd is not None:
+                        esd_f = float(raw_esd)
+                        if math.isfinite(esd_f) and esd_f > 0.0:
+                            return ParamValue(val, esd_f, True)
+                    return ParamValue(val, None, False)
+                return ParamValue(val, None, False if fixed_angle_if_no_cov else True)
+
+            laue_norm = laue.strip().lower().replace("-", "")
+            ortho_angles_fixed = laue_norm in ("m3", "m3m", "4/m", "4/mmm", "mmm", "6/m", "6/mmm", "3", "3m", "3m1", "31m", "cubic", "tetragonal", "orthorhombic", "hexagonal")
+
             cell_params = CellParameters(
-                a=ParamValue(float(cell_vals["length_a"]), float(cell_esds["length_a"]) if cell_refined else None, cell_refined),
-                b=ParamValue(float(cell_vals["length_b"]), float(cell_esds["length_b"]) if cell_refined else None, cell_refined),
-                c=ParamValue(float(cell_vals["length_c"]), float(cell_esds["length_c"]) if cell_refined else None, cell_refined),
-                alpha=ParamValue(float(cell_vals["angle_alpha"]), float(cell_esds["angle_alpha"]) if cell_refined else None, cell_refined),
-                beta=ParamValue(float(cell_vals["angle_beta"]), float(cell_esds["angle_beta"]) if cell_refined else None, cell_refined),
-                gamma=ParamValue(float(cell_vals["angle_gamma"]), float(cell_esds["angle_gamma"]) if cell_refined else None, cell_refined),
-                volume=ParamValue(float(cell_vals["volume"]), float(cell_esds["volume"]) if cell_refined else None, cell_refined),
+                a=_cell_pv("length_a"),
+                b=_cell_pv("length_b"),
+                c=_cell_pv("length_c"),
+                alpha=_cell_pv("angle_alpha", fixed_angle_if_no_cov=ortho_angles_fixed),
+                beta=_cell_pv("angle_beta", fixed_angle_if_no_cov=ortho_angles_fixed),
+                gamma=_cell_pv("angle_gamma", fixed_angle_if_no_cov=ortho_angles_fixed),
+                volume=_cell_pv("volume"),
                 space_group=sp_grp,
                 crystal_system=laue,
+                is_refined=cell_refined,
             )
 
             hap_scale_var = f"{phfx}Scale"
@@ -2652,7 +2980,14 @@ class RietveldSession:
                 raw_rf2 = residuals.get(f"{phfx}Rf^2")
                 rf_val = float(raw_rf) if (raw_rf is not None and math.isfinite(float(raw_rf))) else None
                 rf2_val = float(raw_rf2) if (raw_rf2 is not None and math.isfinite(float(raw_rf2))) else None
-            atoms = self._extract_phase_atoms(p, var_sigs, cell_vals)
+            atoms = self._extract_phase_atoms(
+                p,
+                var_sigs,
+                cell_vals,
+                vary_list=vary_list,
+                cov_matrix=cov_matrix,
+                dep_var_names=dep_var_names,
+            )
             reflections = (
                 self._extract_phase_reflections(p.name, limits, lebail=phase_is_lebail)
                 if active
@@ -2697,6 +3032,13 @@ class RietveldSession:
 
         excluded_regions = self.get_excluded_regions()
         inst_prof_flags = self.get_instrument_profile_flags()
+        is_frac_counts = bool(self.diffraction_data.is_fractional_counts) if self.diffraction_data is not None else False
+        noise_var_ratio = self.diffraction_data.noise_variance_ratio if self.diffraction_data is not None else None
+        has_expl_esd = bool(
+            self.diffraction_data is not None
+            and self.diffraction_data.esd is not None
+            and self.diffraction_data.source_format in ("xye", "dat_xye", "dat_gsas_bank")
+        )
 
         return RefinementResult(
             step_id=self._step_counter if step_id is None else int(step_id),
@@ -2723,12 +3065,17 @@ class RietveldSession:
             instrument_profile_flags=inst_prof_flags,
             damping=self.get_damping(),
             qpa_error=qpa_error,
+            y_weight=y_weight,
+            is_fractional_counts=is_frac_counts,
+            noise_variance_ratio=noise_var_ratio,
+            has_explicit_esd=has_expl_esd,
         )
 
-    def export_gpx_path(self) -> Path:
-        """Сохраняет и возвращает путь к текущему реальному проекту .gpx."""
+    def export_gpx_path(self, save: bool = False) -> Path:
+        """Возвращает путь к текущему реальному проекту .gpx (без принудительной перезаписи, если save=False)."""
         self._require_project()
-        self._safe_save_gpx()
+        if save or not self.gpx_path.exists() or self.gpx_path.stat().st_size == 0:
+            self._safe_save_gpx()
         return self.gpx_path
 
 

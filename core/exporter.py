@@ -20,6 +20,7 @@ import io
 import math
 import re
 import shutil
+import tempfile
 import zipfile
 from dataclasses import dataclass
 from datetime import datetime
@@ -40,7 +41,7 @@ from core.diagnostics import (
     humanize_gsas_param,
 )
 from core.dron_parser import RadiationMetadata
-from core.gsas_engine import EIGHT_PI_SQ, ParamValue, RefinementResult, RietveldSession
+from core.gsas_engine import EIGHT_PI_SQ, ParamValue, RefinementResult, RietveldSession, _CYRILLIC_TRANSLIT
 from core.version import APP_NAME, APP_VERSION
 
 # Кристаллографические обозначения для безопасного преобразования в HTML-индексы <sub>
@@ -185,8 +186,38 @@ class AtomTableRow:
 
 
 def _sanitize_name(name: str) -> str:
-    safe = re.sub(r"[^A-Za-z0-9._-]+", "_", name.strip()).strip("_")
+    translit = "".join(_CYRILLIC_TRANSLIT.get(ch, ch) for ch in str(name).strip())
+    safe = re.sub(r"[^A-Za-z0-9._-]+", "_", translit).strip("_")
+    safe = re.sub(r"_+", "_", safe)
     return safe or "phase"
+
+
+def _unique_phase_slug(phase_name: str, phase_id: int, used_lower: set[str]) -> str:
+    """Возвращает регистронезависимо уникальное безопасное имя фазы для CIF и таблиц в ZIP."""
+    base = _sanitize_name(phase_name)
+    if base.lower() not in used_lower:
+        used_lower.add(base.lower())
+        return base
+    cand = f"{base}_p{int(phase_id)}"
+    if cand.lower() not in used_lower:
+        used_lower.add(cand.lower())
+        return cand
+    idx = 2
+    while f"{cand}_{idx}".lower() in used_lower:
+        idx += 1
+    unique = f"{cand}_{idx}"
+    used_lower.add(unique.lower())
+    return unique
+
+
+_SUPERSCRIPT_DIGITS: dict[str, str] = {
+    "0": "⁰", "1": "¹", "2": "²", "3": "³", "4": "⁴",
+    "5": "⁵", "6": "⁶", "7": "⁷", "8": "⁸", "9": "⁹", "-": "⁻",
+}
+
+
+def _to_superscript(num: int) -> str:
+    return "".join(_SUPERSCRIPT_DIGITS[ch] for ch in str(int(num)))
 
 
 def _normalize_decimal_zero(val_d: Decimal, quant: Optional[Decimal] = None) -> Decimal:
@@ -205,20 +236,30 @@ def format_val_esd(
 ) -> str:
     """Форматирует число и его стандартную неопределенность по правилу IUCr (Rule of 19).
 
-    Правило:
+    Правило (Acta Cryst. C §2.15):
     - Если первые две значащие цифры esd лежат в диапазоне 10..19 -> оставляются
       2 значащие цифры в скобках (16.99934 ± 0.00145 -> '16.9993(15)').
     - Если >= 20 -> оставляется 1 значащая цифра (16.99934 ± 0.0024 -> '16.999(2)',
       а при округлении 9.6 -> 10 сохраняется '1.235(10)').
-    - Если esd is None или <= 0 -> выводится число с `fixed_decimals` знаками
-      (и пометкой ' (fix)', если fixed_suffix=True).
+    - Если prec_exp > 0 (ошибка >= 10), число выводится в научной записи
+      ('1.2(2) × 10²', '1.235(15) × 10⁴'), чтобы скобки всегда лежали в (2..19).
+    - Если esd is None или == 0 -> выводится фиксированное число с `fixed_decimals`
+      знаками (и пометкой ' (fix)', если fixed_suffix=True).
+    - Если esd отрицателен или не конечен (NaN/Inf) -> возвращается '—'.
     """
     if value is None or not math.isfinite(float(value)):
         return "—"
 
     val_d = Decimal(str(float(value)))
 
-    if esd is None or not math.isfinite(float(esd)) or float(esd) <= 0.0:
+    if esd is not None:
+        esd_f = float(esd)
+        if not math.isfinite(esd_f) or esd_f < 0.0:
+            return "—"
+    else:
+        esd_f = 0.0
+
+    if esd is None or esd_f == 0.0:
         if fixed_decimals > 0:
             quant = Decimal(10) ** (-fixed_decimals)
             val_rounded = _normalize_decimal_zero(
@@ -232,7 +273,7 @@ def format_val_esd(
             text = f"{int(val_rounded)}"
         return f"{text} (fix)" if fixed_suffix else text
 
-    esd_d = Decimal(str(float(esd)))
+    esd_d = Decimal(str(esd_f))
     exp = esd_d.adjusted()
 
     scale_2 = Decimal(10) ** (exp - 1)
@@ -256,9 +297,18 @@ def format_val_esd(
         decimals = -prec_exp
         return f"{val_rounded:.{decimals}f}({esd_digits})"
 
-    val_int = int(val_rounded)
-    esd_full = esd_digits * (10**prec_exp)
-    return f"{val_int}({esd_full})"
+    # prec_exp > 0: используем научную нотацию (Acta Cryst. C §2.15), чтобы s.u. в скобках была в (2..19)
+    val_exp = val_rounded.adjusted() if val_rounded != 0 else prec_exp
+    if val_exp < prec_exp:
+        val_exp = prec_exp
+    mant_decimals = val_exp - prec_exp
+    mant_quant = Decimal(10) ** (-mant_decimals) if mant_decimals > 0 else Decimal("1")
+    mantissa = _normalize_decimal_zero(
+        val_rounded.scaleb(-val_exp).quantize(mant_quant, rounding=ROUND_HALF_UP),
+        mant_quant,
+    )
+    mant_str = f"{mantissa:.{mant_decimals}f}" if mant_decimals > 0 else f"{int(mantissa)}"
+    return f"{mant_str}({esd_digits}) × 10{_to_superscript(val_exp)}"
 
 
 def _format_param_value(param: ParamValue, fixed_decimals: int = 4, scale: float = 1.0) -> str:
@@ -309,8 +359,25 @@ def build_publication_figure(
     else:
         lo, hi = float(tth[0]), float(tth[-1])
 
-    y_min = float(min(np.min(y_obs), np.min(y_calc)))
-    y_max = float(max(np.max(y_obs), np.max(y_calc)))
+    excl_mask = np.zeros(tth.shape, dtype=bool)
+    excl_regions_clipped: list[tuple[float, float]] = []
+    for ex_a, ex_b in (result.excluded_regions or []):
+        ex_lo = min(float(ex_a), float(ex_b))
+        ex_hi = max(float(ex_a), float(ex_b))
+        excl_mask |= (tth >= ex_lo) & (tth <= ex_hi)
+        clip_lo = max(lo, ex_lo)
+        clip_hi = min(hi, ex_hi)
+        if clip_hi > clip_lo:
+            excl_regions_clipped.append((clip_lo, clip_hi))
+
+    incl_mask = (~excl_mask) & np.isfinite(y_obs) & np.isfinite(y_calc) & np.isfinite(y_diff)
+    if not np.any(incl_mask):
+        incl_mask = np.isfinite(y_obs) & np.isfinite(y_calc) & np.isfinite(y_diff)
+    if not np.any(incl_mask):
+        raise ValueError("Нет конечных экспериментальных точек для построения графика.")
+
+    y_min = float(min(np.min(y_obs[incl_mask]), np.min(y_calc[incl_mask])))
+    y_max = float(max(np.max(y_obs[incl_mask]), np.max(y_calc[incl_mask])))
     span = max(y_max - y_min, 1.0)
 
     active_phases = [ph for ph in result.phases.values() if ph.active]
@@ -324,10 +391,15 @@ def build_publication_figure(
     else:
         y_ticks_bottom = y_min - 0.03 * span
 
-    diff_max = float(np.max(y_diff))
-    diff_min = float(np.min(y_diff))
+    diff_max = float(np.max(y_diff[incl_mask]))
+    diff_min = float(np.min(y_diff[incl_mask]))
     diff_offset = y_ticks_bottom - 0.045 * span - diff_max
     y_diff_shifted = y_diff + diff_offset
+
+    y_obs_plot = np.where(excl_mask, np.nan, y_obs)
+    y_calc_plot = np.where(excl_mask, np.nan, y_calc)
+    y_bkg_plot = np.where(excl_mask, np.nan, y_bkg)
+    y_diff_plot = np.where(excl_mask, np.nan, y_diff_shifted)
 
     ylim_bottom = diff_offset + diff_min - 0.05 * span
     ylim_top = y_max + 0.07 * span
@@ -347,10 +419,24 @@ def build_publication_figure(
         fig, ax = plt.subplots(figsize=fig_size, facecolor="white")
         ax.set_facecolor("white")
 
+        # 0. Штриховка исключённых областей 2theta
+        for ex_idx, (ex_lo, ex_hi) in enumerate(excl_regions_clipped):
+            ax.axvspan(
+                ex_lo,
+                ex_hi,
+                facecolor="#F1F5F9",
+                edgecolor="#94A3B8",
+                hatch="///",
+                alpha=0.55,
+                linewidth=0.5,
+                label="Исключено" if ex_idx == 0 else None,
+                zorder=1,
+            )
+
         # 1. Экспериментальные точки, расчет и фон
         ax.plot(
             tth,
-            y_obs,
+            y_obs_plot,
             marker="o",
             markersize=2.4,
             markerfacecolor="none",
@@ -362,7 +448,7 @@ def build_publication_figure(
         )
         ax.plot(
             tth,
-            y_calc,
+            y_calc_plot,
             color=cfg["calc_color"],
             linewidth=cfg["line_width"],
             label=r"$Y_{\mathrm{calc}}$",
@@ -371,7 +457,7 @@ def build_publication_figure(
         if show_background:
             ax.plot(
                 tth,
-                y_bkg,
+                y_bkg_plot,
                 color=cfg["bkg_color"],
                 linestyle="--",
                 linewidth=0.85,
@@ -416,7 +502,7 @@ def build_publication_figure(
         )
         ax.plot(
             tth,
-            y_diff_shifted,
+            y_diff_plot,
             color=cfg["diff_color"],
             linewidth=0.8,
             label=r"$Y_{\mathrm{obs}} - Y_{\mathrm{calc}}$",
@@ -662,6 +748,13 @@ def export_summary_csv(
     return payload
 
 
+def _escape_markdown_cell(text: Any) -> str:
+    """Экранирует символ разделителя столбцов `|` и переносы строк в ячейках Markdown-таблиц."""
+    s = str(text)
+    s = s.replace("\r\n", " ").replace("\n", " ").replace("\r", " ")
+    return s.replace("|", r"\|")
+
+
 def export_summary_markdown(
     rows: list[SummaryRow],
     output_path: Optional[Path] = None,
@@ -672,7 +765,10 @@ def export_summary_markdown(
         "| :--- | :--- | :--- | :--- |",
     ]
     for row in rows:
-        lines.append(f"| {row.section} | {row.parameter} | `{row.value_str}` | {row.unit} |")
+        lines.append(
+            f"| {_escape_markdown_cell(row.section)} | {_escape_markdown_cell(row.parameter)} | "
+            f"`{_escape_markdown_cell(row.value_str)}` | {_escape_markdown_cell(row.unit)} |"
+        )
     text = "\n".join(lines) + "\n"
     if output_path is not None:
         out = Path(output_path)
@@ -681,32 +777,81 @@ def export_summary_markdown(
     return text
 
 
+_LATEX_TOKEN_MAP: dict[str, str] = {
+    "R_F^2": r"$R_{F}^{2}$",
+    "R_F²": r"$R_{F}^{2}$",
+    "R_wp": r"$R_{\mathrm{wp}}$",
+    "R_exp": r"$R_{\mathrm{exp}}$",
+    "R_p": r"$R_{p}$",
+    "R_F": r"$R_{F}$",
+    "chi^2": r"$\chi^{2}$",
+    "χ²": r"$\chi^{2}$",
+    "N_obs": r"$N_{\mathrm{obs}}$",
+    "N_vars": r"$N_{\mathrm{vars}}$",
+    "U_iso": r"$U_{\mathrm{iso}}$",
+    "U_eq": r"$U_{\mathrm{eq}}$",
+    "B_iso": r"$B_{\mathrm{iso}}$",
+    "μ_eff": r"$\mu_{\mathrm{eff}}$",
+    "10^-6": r"$10^{-6}$",
+    "10⁻⁶": r"$10^{-6}$",
+    "× 10⁰": r"$\times 10^{0}$",
+    "× 10¹": r"$\times 10^{1}$",
+    "× 10²": r"$\times 10^{2}$",
+    "× 10³": r"$\times 10^{3}$",
+    "× 10⁴": r"$\times 10^{4}$",
+    "× 10⁵": r"$\times 10^{5}$",
+    "× 10⁶": r"$\times 10^{6}$",
+    "× 10⁷": r"$\times 10^{7}$",
+    "× 10⁸": r"$\times 10^{8}$",
+    "× 10⁹": r"$\times 10^{9}$",
+    "2θ": r"$2\theta$",
+    "Å³": r"\AA{}$^{3}$",
+    "Å²": r"\AA{}$^{2}$",
+    "Å": r"\AA{}",
+    "⁻¹": r"$^{-1}$",
+    "²": r"$^{2}$",
+    "³": r"$^{3}$",
+    "⁰": r"$^{0}$",
+    "¹": r"$^{1}$",
+    "⁴": r"$^{4}$",
+    "⁵": r"$^{5}$",
+    "⁶": r"$^{6}$",
+    "⁷": r"$^{7}$",
+    "⁸": r"$^{8}$",
+    "⁹": r"$^{9}$",
+    "°": r"$^{\circ}$",
+    "α": r"$\alpha$",
+    "β": r"$\beta$",
+    "γ": r"$\gamma$",
+    "θ": r"$\theta$",
+    "μ": r"$\mu$",
+    "Δ": r"$\Delta$",
+    "σ": r"$\sigma$",
+    "λ": r"$\lambda$",
+    "×": r"$\times$",
+    "±": r"$\pm$",
+    "—": "---",
+    "–": "--",
+    "\\": r"\textbackslash{}",
+    "{": r"\{",
+    "}": r"\}",
+    "^": r"\textasciicircum{}",
+    "~": r"\textasciitilde{}",
+    "&": r"\&",
+    "%": r"\%",
+    "$": r"\$",
+    "#": r"\#",
+    "_": r"\_",
+}
+
+_LATEX_SINGLE_PASS_RE: re.Pattern[str] = re.compile(
+    "|".join(re.escape(k) for k in sorted(_LATEX_TOKEN_MAP, key=len, reverse=True))
+)
+
+
 def _escape_latex(text: str) -> str:
-    """Экранирует спецсимволы LaTeX и переводит типовые греческие/кристаллографические символы."""
-    replacements = (
-        ("\\", r"\textbackslash{}"),
-        ("&", r"\&"),
-        ("%", r"\%"),
-        ("$", r"\$"),
-        ("#", r"\#"),
-        ("_", r"\_"),
-        ("{", r"\{"),
-        ("}", r"\}"),
-        ("Å³", r"\AA$^{3}$"),
-        ("Å", r"\AA{}"),
-        ("°", r"$^{\circ}$"),
-        ("α", r"$\alpha$"),
-        ("β", r"$\beta$"),
-        ("γ", r"$\gamma$"),
-        ("2θ", r"$2\theta$"),
-        ("χ²", r"$\chi^{2}$"),
-        ("10^-6", r"$10^{-6}$"),
-        ("—", "---"),
-    )
-    out = str(text)
-    for src, dst in replacements:
-        out = out.replace(src, dst)
-    return out
+    """Однопроходно экранирует спецсимволы LaTeX и переводит научные метки в корректный math mode."""
+    return _LATEX_SINGLE_PASS_RE.sub(lambda m: _LATEX_TOKEN_MAP[m.group(0)], str(text))
 
 
 def export_summary_latex(
@@ -831,8 +976,9 @@ def export_atoms_markdown(
     ]
     for r in rows:
         lines.append(
-            f"| {r.phase} | `{r.label}` | {r.element} | {r.mult} | "
-            f"`{r.x_str}` | `{r.y_str}` | `{r.z_str}` | `{r.frac_str}` | `{r.u_iso_str}` | `{r.b_iso_str}` |"
+            f"| {_escape_markdown_cell(r.phase)} | `{_escape_markdown_cell(r.label)}` | {_escape_markdown_cell(r.element)} | {r.mult} | "
+            f"`{_escape_markdown_cell(r.x_str)}` | `{_escape_markdown_cell(r.y_str)}` | `{_escape_markdown_cell(r.z_str)}` | "
+            f"`{_escape_markdown_cell(r.frac_str)}` | `{_escape_markdown_cell(r.u_iso_str)}` | `{_escape_markdown_cell(r.b_iso_str)}` |"
         )
     text = "\n".join(lines) + "\n"
     if output_path is not None:
@@ -890,18 +1036,54 @@ def export_fit_curves_csv(
     result: RefinementResult,
     output_path: Optional[Path] = None,
 ) -> bytes:
-    """Экспортирует кривые профиля (two_theta, y_obs, y_calc, y_bkg, y_diff) в CSV (UTF-8-BOM)."""
+    """Экспортирует кривые профиля (two_theta, y_obs, y_calc, y_bkg, y_diff, used_in_fit, sigma, weight) в CSV (UTF-8-BOM)."""
+    tth_arr = np.asarray(result.two_theta, dtype=np.float64)
+    y_obs_arr = np.asarray(result.y_obs, dtype=np.float64)
+    y_calc_arr = np.asarray(result.y_calc, dtype=np.float64)
+    y_bkg_arr = np.asarray(result.y_bkg, dtype=np.float64)
+    y_diff_arr = np.asarray(result.y_diff, dtype=np.float64)
+    yw_arr = (
+        np.asarray(result.y_weight, dtype=np.float64)
+        if (result.y_weight is not None and len(result.y_weight) == tth_arr.size)
+        else None
+    )
+
+    excl_mask = np.zeros(tth_arr.shape, dtype=bool)
+    for ex_a, ex_b in (result.excluded_regions or []):
+        ex_lo = min(float(ex_a), float(ex_b))
+        ex_hi = max(float(ex_a), float(ex_b))
+        excl_mask |= (tth_arr >= ex_lo) & (tth_arr <= ex_hi)
+
     sio = io.StringIO()
     writer = csv.writer(sio, lineterminator="\n")
-    writer.writerow(["two_theta", "y_obs", "y_calc", "y_bkg", "y_diff"])
-    for tth, y_o, y_c, y_b, y_d in zip(
-        result.two_theta,
-        result.y_obs,
-        result.y_calc,
-        result.y_bkg,
-        result.y_diff,
-    ):
-        writer.writerow([f"{float(tth):.6f}", f"{float(y_o):.6f}", f"{float(y_c):.6f}", f"{float(y_b):.6f}", f"{float(y_d):.6f}"])
+    writer.writerow(["two_theta", "y_obs", "y_calc", "y_bkg", "y_diff", "used_in_fit", "sigma", "weight"])
+    for idx in range(tth_arr.size):
+        tth = float(tth_arr[idx])
+        y_o = float(y_obs_arr[idx])
+        y_c = float(y_calc_arr[idx])
+        y_b = float(y_bkg_arr[idx])
+        y_d = float(y_diff_arr[idx])
+        is_excl = bool(excl_mask[idx])
+        if yw_arr is not None:
+            w_raw = float(yw_arr[idx])
+            used = 0 if (is_excl or not math.isfinite(w_raw) or w_raw <= 0.0) else 1
+            w_val = w_raw if used else 0.0
+            sig_val = (1.0 / math.sqrt(w_val)) if (used and w_val > 0.0) else float("nan")
+        else:
+            used = 0 if (is_excl or not math.isfinite(y_o) or y_o <= 0.0) else 1
+            sig_val = math.sqrt(max(y_o, 1.0)) if used else float("nan")
+            w_val = (1.0 / (sig_val * sig_val)) if (used and sig_val > 0.0) else 0.0
+        sig_str = f"{sig_val:.6f}" if math.isfinite(sig_val) else ""
+        writer.writerow([
+            f"{tth:.6f}",
+            f"{y_o:.6f}",
+            f"{y_c:.6f}",
+            f"{y_b:.6f}",
+            f"{y_d:.6f}",
+            str(used),
+            sig_str,
+            f"{w_val:.10g}",
+        ])
 
     payload = ("\ufeff" + sio.getvalue()).encode("utf-8")
     if output_path is not None:
@@ -1056,12 +1238,12 @@ def export_analysis_report_markdown(
         "",
         "| Параметр | Значение |",
         "| :--- | :--- |",
-        f"| Сессия | `{ctx['session_name']}` |",
-        f"| Образец | {ctx['sample_name']} |",
-        f"| Исходный файл | `{ctx['source_file']}` (формат: `{ctx['source_format']}`) |",
-        f"| Излучение | {_format_radiation_summary(rad)} |",
-        f"| Режим уточнения | {mode_label} |",
-        f"| Текущий шаг | #{result.step_id}: {result.description} |",
+        f"| Сессия | `{_escape_markdown_cell(ctx['session_name'])}` |",
+        f"| Образец | {_escape_markdown_cell(ctx['sample_name'])} |",
+        f"| Исходный файл | `{_escape_markdown_cell(ctx['source_file'])}` (формат: `{_escape_markdown_cell(ctx['source_format'])}`) |",
+        f"| Излучение | {_escape_markdown_cell(_format_radiation_summary(rad))} |",
+        f"| Режим уточнения | {_escape_markdown_cell(mode_label)} |",
+        f"| Текущий шаг | #{result.step_id}: {_escape_markdown_cell(result.description)} |",
         f"| Диапазон 2θ | {result.limits[0]:.2f}° — {result.limits[1]:.2f}° |",
         f"| Исключённые области 2θ | {excl_text} |",
         f"| Zero-shift (°) | `{_format_param_value(result.zero, 4)}` |",
@@ -1090,10 +1272,17 @@ def export_analysis_report_markdown(
     phase_records = _format_phase_report_records(result)
     if phase_records:
         cols = list(phase_records[0].keys())
-        lines.append("| " + " | ".join(cols) + " |")
+        lines.append("| " + " | ".join(_escape_markdown_cell(c) for c in cols) + " |")
         lines.append("| " + " | ".join([":---"] * len(cols)) + " |")
         for rec in phase_records:
-            lines.append("| " + " | ".join(rec[c] for c in cols) + " |")
+            lines.append("| " + " | ".join(_escape_markdown_cell(rec[c]) for c in cols) + " |")
+        if result.mode != "lebail":
+            lines.append("")
+            lines.append(
+                "> *Примечание по CIF:* экспортируемые файлы `refined_*.cif` формируются в структурном режиме "
+                "GSAS-II (`quickmode`, без стандартных неопределённостей s.u.); полные значения `val(esd)` "
+                "приведены в таблицах данного отчёта, `summary.csv` и `summary.tex`."
+            )
     else:
         lines.append("_Активные фазы отсутствуют._")
     lines.append("")
@@ -1142,8 +1331,8 @@ def export_analysis_report_markdown(
             ]
         )
         for corr in result.high_correlations:
-            v1 = humanize_gsas_param(corr.var1, phase_map)
-            v2 = humanize_gsas_param(corr.var2, phase_map)
+            v1 = _escape_markdown_cell(humanize_gsas_param(corr.var1, phase_map))
+            v2 = _escape_markdown_cell(humanize_gsas_param(corr.var2, phase_map))
             lines.append(f"| {v1} | {v2} | {corr.correlation:.3f} |")
         lines.append("")
     else:
@@ -1162,7 +1351,9 @@ def export_analysis_report_markdown(
         for rec in history:
             rwp_s = f"{rec.rwp:.2f}" if rec.rwp is not None else "—"
             gof_s = f"{rec.gof:.3f}" if rec.gof is not None else "—"
-            lines.append(f"| {rec.step_id} | {rec.description} | {rwp_s} | {gof_s} | {rec.timestamp} |")
+            lines.append(
+                f"| {rec.step_id} | {_escape_markdown_cell(rec.description)} | {rwp_s} | {gof_s} | {_escape_markdown_cell(rec.timestamp)} |"
+            )
     else:
         lines.append("| 0 | Нет записей истории | — | — | — |")
 
@@ -1220,6 +1411,14 @@ def export_analysis_report_html(
             f'<div class="table-wrap"><table><thead><tr>{phases_thead}</tr></thead>'
             f"<tbody>{phases_tbody}</tbody></table></div>"
         )
+        if result.mode != "lebail":
+            phases_html += (
+                '<p class="muted" style="font-size:11.5px;margin-top:4px;">'
+                "Примечание: экспортируемые файлы <code>refined_*.cif</code> формируются в структурном режиме "
+                "GSAS-II (<code>quickmode</code>, без стандартных неопределённостей s.u.); полные значения "
+                "<code>val(esd)</code> приведены в таблицах отчёта, <code>summary.csv</code> и <code>summary.tex</code>."
+                "</p>"
+            )
     else:
         phases_html = '<p class="muted">Активные фазы отсутствуют.</p>'
 
@@ -1451,7 +1650,7 @@ def export_phase_cifs(
     output_dir: Path,
     active_only: bool = True,
 ) -> dict[str, Path]:
-    """Экспортирует уточненную структуру каждой фазы в стандартный .cif через GSASIIscriptable."""
+    """Экспортирует уточненную структуру каждой фазы в структурный .cif через GSASIIscriptable (quickmode)."""
     if session.gpx is None or session.hist is None:
         raise RuntimeError("Сессия не инициализирована.")
 
@@ -1459,14 +1658,20 @@ def export_phase_cifs(
     out_dir.mkdir(parents=True, exist_ok=True)
 
     exported: dict[str, Path] = {}
-    for phase in session.gpx.phases():
+    used_slugs_lower: set[str] = set()
+    hist_phases = (
+        session._hist_phases()
+        if hasattr(session, "_hist_phases")
+        else list(session.gpx.phases())
+    )
+    for phase in hist_phases:
         if active_only:
             hap = phase.data.get("Histograms", {}).get(session.hist.name, {})
             if not hap.get("Use", True):
                 continue
-        safe_name = _sanitize_name(phase.name)
+        safe_name = _unique_phase_slug(phase.name, int(phase.id), used_slugs_lower)
         cif_out = out_dir / f"refined_{safe_name}.cif"
-        # В текущей версии GSASIIscriptable поддерживается только quickmode=True
+        # В текущей версии GSASIIscriptable поддерживается только quickmode=True (структурный CIF без s.u.)
         phase.export_CIF(str(cif_out), quickmode=True)
         exported[phase.name] = cif_out
 
@@ -1534,12 +1739,8 @@ def build_export_bundle_artifacts(
         show_metrics_box=show_metrics_box,
     )
 
-    bundle_dir = session.session_dir / "_bundle_tmp"
-    if bundle_dir.exists():
-        shutil.rmtree(bundle_dir)
-    bundle_dir.mkdir(parents=True, exist_ok=True)
-
-    try:
+    with tempfile.TemporaryDirectory(prefix="diffracta_bundle_") as tmp_dir_str:
+        bundle_dir = Path(tmp_dir_str)
         gpx_file = session.export_gpx_path()
         gpx_bytes = gpx_file.read_bytes()
         if is_lebail:
@@ -1567,13 +1768,14 @@ def build_export_bundle_artifacts(
             for cif_name, cif_data in cif_bytes_map.items():
                 zf.writestr(cif_name, cif_data)
             if not is_lebail:
+                used_atom_slugs_lower: set[str] = set()
                 for ph in result.phases.values():
                     if not ph.active or ph.lebail or not ph.atoms:
                         continue
                     ph_rows = build_atoms_rows(result, phase_name=ph.name, active_only=False)
                     if not ph_rows:
                         continue
-                    safe_ph = _sanitize_name(ph.name)
+                    safe_ph = _unique_phase_slug(ph.name, int(ph.phase_id), used_atom_slugs_lower)
                     zf.writestr(f"atoms_{safe_ph}.csv", export_atoms_csv(ph_rows))
                     zf.writestr(f"atoms_{safe_ph}.md", export_atoms_markdown(ph_rows).encode("utf-8"))
                     zf.writestr(
@@ -1585,8 +1787,6 @@ def build_export_bundle_artifacts(
                         ).encode("utf-8"),
                     )
         zip_bytes = zip_buf.getvalue()
-    finally:
-        shutil.rmtree(bundle_dir, ignore_errors=True)
 
     if output_zip_path is not None:
         out = Path(output_zip_path)

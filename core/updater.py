@@ -22,7 +22,7 @@ from typing import Any, Optional
 import core.version as version_mod
 
 _SEMVER_RE: re.Pattern[str] = re.compile(
-    r"^[vV]?(\d+)\.(\d+)(?:\.(\d+))?(?:[-+][A-Za-z0-9_.-]+)?$"
+    r"^[vV]?(\d+)\.(\d+)(?:\.(\d+))?(?:-([A-Za-z0-9.-]+))?(?:\+[A-Za-z0-9.-]+)?$"
 )
 _REPO_RE: re.Pattern[str] = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 
@@ -83,12 +83,8 @@ class UpdateCheckResult:
     error_message: str = ""
 
 
-def parse_semver(tag: str) -> tuple[int, int, int]:
-    """Разбирает строку версии (с опциональным префиксом 'v' и суффиксом '-rc1') в (major, minor, patch).
-
-    Raises:
-        ValueError: если строка не является корректным тегом SemVer.
-    """
+def parse_semver_full(tag: str) -> tuple[int, int, int, tuple[str, ...]]:
+    """Разбирает строку версии по SemVer 2.0.0 в `(major, minor, patch, prerelease_ids)`."""
     if not isinstance(tag, str):
         raise ValueError(f"Некорректный тип версии: {type(tag).__name__}")
     raw = tag.strip()
@@ -98,13 +94,75 @@ def parse_semver(tag: str) -> tuple[int, int, int]:
     major = int(match.group(1))
     minor = int(match.group(2))
     patch = int(match.group(3)) if match.group(3) is not None else 0
+    pre_raw = match.group(4)
+    if pre_raw is not None:
+        parts = pre_raw.split(".")
+        if any(not p for p in parts):
+            raise ValueError(f"Некорректный pre-release суффикс версии: {tag!r}")
+        pre_ids = tuple(parts)
+    else:
+        pre_ids = ()
+    return (major, minor, patch, pre_ids)
+
+
+def parse_semver(tag: str) -> tuple[int, int, int]:
+    """Разбирает строку версии (с опциональным префиксом 'v' и суффиксом '-rc1') в (major, minor, patch).
+
+    Raises:
+        ValueError: если строка не является корректным тегом SemVer.
+    """
+    major, minor, patch, _ = parse_semver_full(tag)
     return (major, minor, patch)
 
 
-def is_newer_version(latest: str, current: str) -> bool:
-    """Возвращает True, если версия `latest` строго новее `current` по SemVer."""
+def _compare_prerelease(pre_a: tuple[str, ...], pre_b: tuple[str, ...]) -> int:
+    """Сравнивает pre-release кортежи строго по SemVer 2.0.0 §11.4."""
+    if not pre_a and not pre_b:
+        return 0
+    if not pre_a:
+        return 1  # стабильный релиз > pre-release
+    if not pre_b:
+        return -1
+
+    for a_tok, b_tok in zip(pre_a, pre_b):
+        a_is_num = a_tok.isdigit()
+        b_is_num = b_tok.isdigit()
+        if a_is_num and b_is_num:
+            ai, bi = int(a_tok), int(b_tok)
+            if ai != bi:
+                return 1 if ai > bi else -1
+        elif a_is_num != b_is_num:
+            # По SemVer 2.0.0 числовые идентификаторы имеют более низкий приоритет, чем алфавитно-цифровые
+            return -1 if a_is_num else 1
+        elif a_tok != b_tok:
+            return 1 if a_tok > b_tok else -1
+
+    if len(pre_a) != len(pre_b):
+        return 1 if len(pre_a) > len(pre_b) else -1
+    return 0
+
+
+def compare_semver(ver_a: str, ver_b: str) -> int:
+    """Сравнивает две версии SemVer 2.0.0: возвращает -1, 0 или +1."""
+    a_maj, a_min, a_pat, a_pre = parse_semver_full(ver_a)
+    b_maj, b_min, b_pat, b_pre = parse_semver_full(ver_b)
+    if (a_maj, a_min, a_pat) != (b_maj, b_min, b_pat):
+        return 1 if (a_maj, a_min, a_pat) > (b_maj, b_min, b_pat) else -1
+    return _compare_prerelease(a_pre, b_pre)
+
+
+def is_newer_version(latest: str, current: str, include_prerelease: bool = False) -> bool:
+    """Возвращает True, если `latest` строго новее `current` по SemVer 2.0.0.
+
+    Если `include_prerelease=False` (по умолчанию), стабильному пользователю
+    (без pre-release в `current`) не предлагаются предварительные релизы (`1.1.0-alpha`, `1.1.0-rc1`).
+    """
     try:
-        return parse_semver(latest) > parse_semver(current)
+        _, _, _, lat_pre = parse_semver_full(latest)
+        _, _, _, cur_pre = parse_semver_full(current)
+        if not include_prerelease and lat_pre and not cur_pre:
+            return False
+        return compare_semver(latest, current) > 0
     except ValueError:
         return False
 
@@ -256,6 +314,7 @@ _BG_LOCK = threading.Lock()
 _BG_RESULT: Optional[UpdateCheckResult] = None
 _BG_IN_FLIGHT: bool = False
 _BG_REPO_CHECKED: Optional[str] = None
+_BG_GENERATION: int = 0
 
 
 def get_cached_update_result() -> Optional[UpdateCheckResult]:
@@ -266,8 +325,9 @@ def get_cached_update_result() -> Optional[UpdateCheckResult]:
 
 def reset_background_update_cache() -> None:
     """Сбрасывает кэш фоновой проверки обновлений (для тестов и принудительной перепроверки)."""
-    global _BG_RESULT, _BG_IN_FLIGHT, _BG_REPO_CHECKED
+    global _BG_RESULT, _BG_IN_FLIGHT, _BG_REPO_CHECKED, _BG_GENERATION
     with _BG_LOCK:
+        _BG_GENERATION += 1
         _BG_RESULT = None
         _BG_IN_FLIGHT = False
         _BG_REPO_CHECKED = None
@@ -284,13 +344,15 @@ def start_background_update_check(
     При ненастроенном GITHUB_REPO мгновенно возвращает `status='unconfigured'`
     без создания потока и без сетевых обращений.
     """
-    global _BG_RESULT, _BG_IN_FLIGHT, _BG_REPO_CHECKED
+    global _BG_RESULT, _BG_IN_FLIGHT, _BG_REPO_CHECKED, _BG_GENERATION
     cur_ver = str(current_version or version_mod.APP_VERSION).strip()
     resolved_repo = resolve_github_repo(repo)
     if not resolved_repo:
         res = UpdateCheckResult(status="unconfigured", current_version=cur_ver)
         with _BG_LOCK:
+            _BG_GENERATION += 1
             _BG_RESULT = res
+            _BG_IN_FLIGHT = False
             _BG_REPO_CHECKED = ""
         return res
 
@@ -300,6 +362,8 @@ def start_background_update_check(
                 return _BG_RESULT
             if _BG_IN_FLIGHT:
                 return None
+        _BG_GENERATION += 1
+        my_gen = _BG_GENERATION
         _BG_IN_FLIGHT = True
         _BG_REPO_CHECKED = resolved_repo
 
@@ -318,8 +382,9 @@ def start_background_update_check(
                 error_message=str(exc),
             )
         with _BG_LOCK:
-            _BG_RESULT = result
-            _BG_IN_FLIGHT = False
+            if _BG_GENERATION == my_gen:
+                _BG_RESULT = result
+                _BG_IN_FLIGHT = False
 
     thread = threading.Thread(
         target=_worker,

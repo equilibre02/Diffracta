@@ -368,7 +368,7 @@ def _check_extended_reports_and_bundle(work_dir: Path, sess: RietveldSession, re
     fit_csv = export_fit_curves_csv(res, output_path=out_dir / "fit_curves.csv")
     assert fit_csv.startswith(b"\xef\xbb\xbf")
     parsed_curves = list(csv.reader(io.StringIO(fit_csv.decode("utf-8-sig"))))
-    assert parsed_curves[0] == ["two_theta", "y_obs", "y_calc", "y_bkg", "y_diff"]
+    assert parsed_curves[0] == ["two_theta", "y_obs", "y_calc", "y_bkg", "y_diff", "used_in_fit", "sigma", "weight"]
     assert len(parsed_curves) == len(res.two_theta) + 1
 
     # 4.2 Сводный отчёт Markdown

@@ -105,6 +105,71 @@ RADIATION_PRESETS.update(
 )
 
 
+def estimate_noise_variance_ratio(
+    two_theta: np.ndarray,
+    intensity: np.ndarray,
+) -> tuple[Optional[float], bool]:
+    """Оценивает отношение дисперсии шума к интенсивности sigma^2/I методом вторых разностей.
+
+    Не модифицирует пользовательские данные; возвращает (variance_ratio_or_None, is_fractional_counts).
+    """
+    y = np.asarray(intensity, dtype=np.float64)
+    if y.size == 0:
+        return None, False
+    finite_y = y[np.isfinite(y)]
+    if finite_y.size == 0:
+        return None, False
+    is_fractional = bool(np.any(np.abs(finite_y - np.round(finite_y)) > 1e-4))
+    if y.size < 20 or np.asarray(two_theta).size != y.size:
+        return None, is_fractional
+
+    pos_y = finite_y[finite_y > 1.0]
+    if pos_y.size < 20:
+        return None, is_fractional
+
+    # Выбираем фоновые окна (не отдельные точки ниже медианы!), чтобы не обрезать
+    # верхнюю половину шумового распределения, но исключить высокие брэгговские пики
+    block_size = max(20, min(50, y.size // 20))
+    n_blocks = y.size // block_size
+    blocks_info: list[tuple[float, np.ndarray]] = []
+    for bi in range(n_blocks):
+        seg = y[bi * block_size : (bi + 1) * block_size]
+        if np.all(np.isfinite(seg)) and float(np.median(seg)) > 1.0:
+            blocks_info.append((float(np.median(seg)), seg))
+
+    if len(blocks_info) >= 3:
+        block_meds = np.array([b[0] for b in blocks_info], dtype=np.float64)
+        med_cut = float(np.percentile(block_meds, 60.0))
+        selected_segs = [seg for med, seg in blocks_info if med <= med_cut + 1e-12]
+    elif blocks_info:
+        selected_segs = [seg for _, seg in blocks_info]
+    else:
+        selected_segs = [y[np.isfinite(y)]]
+
+    d2_parts: list[np.ndarray] = []
+    mid_parts: list[np.ndarray] = []
+    for seg in selected_segs:
+        if seg.size >= 5:
+            d2_parts.append(seg[2:] - 2.0 * seg[1:-1] + seg[:-2])
+            mid_parts.append(seg[1:-1])
+
+    if not d2_parts:
+        return None, is_fractional
+
+    d2 = np.concatenate(d2_parts)
+    mids = np.concatenate(mid_parts)
+    if d2.size < 15:
+        return None, is_fractional
+
+    med_d2 = float(np.median(d2))
+    sigma_est = float(np.median(np.abs(d2 - med_d2))) / (0.67448975 * math.sqrt(6.0))
+    med_y = float(np.median(mids))
+    if not (math.isfinite(sigma_est) and math.isfinite(med_y) and med_y > 0.0):
+        return None, is_fractional
+    ratio = (sigma_est * sigma_est) / med_y
+    return (float(ratio) if math.isfinite(ratio) else None), is_fractional
+
+
 @dataclass
 class DiffractionData:
     """Считанная порошковая дифрактограмма и метаданные."""
@@ -119,6 +184,22 @@ class DiffractionData:
     timestamp: Optional[str] = None
     radiation: RadiationMetadata = field(default_factory=RadiationMetadata)
     converted_path: Optional[Path] = None
+    is_fractional_counts: bool = False
+    noise_variance_ratio: Optional[float] = None
+    nonpositive_intensity_count: int = 0
+
+    def __post_init__(self) -> None:
+        arr_y = np.asarray(self.intensity, dtype=np.float64)
+        if arr_y.size > 0:
+            self.nonpositive_intensity_count = int(np.sum(np.isfinite(arr_y) & (arr_y <= 0.0)))
+            if self.noise_variance_ratio is None:
+                ratio, is_frac = estimate_noise_variance_ratio(self.two_theta, arr_y)
+                self.noise_variance_ratio = ratio
+                if is_frac:
+                    self.is_fractional_counts = True
+            elif not self.is_fractional_counts:
+                fin = arr_y[np.isfinite(arr_y)]
+                self.is_fractional_counts = bool(fin.size > 0 and np.any(np.abs(fin - np.round(fin)) > 1e-4))
 
     @property
     def num_points(self) -> int:
@@ -250,6 +331,7 @@ class IRFConversionResult:
     instprm: GSASInstPrm
     output_path: Path
     comparison_rows: list[dict[str, str]]
+    warnings: list[str] = field(default_factory=list)
 
 
 def _format_instprm_float(value: float) -> str:
@@ -481,19 +563,23 @@ def parse_dron_txt(file_path: Path) -> DiffractionData:
 
     re_timestamp = re.compile(r"^\d{4}[.,-]\d{2}[.,-]\d{2}\s+\d{2}:\d{2}:\d{2}")
     re_sample = re.compile(r"^(?:Образец|Sample)\s*:\s*(.+)$", re.IGNORECASE)
-    re_lam1 = re.compile(r"^Lambda1\s*=\s*([+-]?\d+(?:[.,]\d+)?)", re.IGNORECASE)
-    re_lam2 = re.compile(r"^Lambda2\s*=\s*([+-]?\d+(?:[.,]\d+)?)", re.IGNORECASE)
-    re_lamm = re.compile(r"^Lambdam\s*=\s*([+-]?\d+(?:[.,]\d+)?)", re.IGNORECASE)
-    re_ratio = re.compile(r"^R\s*=\s*([+-]?\d+(?:[.,]\d+)?)", re.IGNORECASE)
+    re_lam1 = re.compile(r"^Lambda1\s*=\s*([+-]?\d+(?:[.,]\d+)?(?:[eEdD][+-]?\d+)?)", re.IGNORECASE)
+    re_lam2 = re.compile(r"^Lambda2\s*=\s*([+-]?\d+(?:[.,]\d+)?(?:[eEdD][+-]?\d+)?)", re.IGNORECASE)
+    re_lamm = re.compile(r"^Lambdam\s*=\s*([+-]?\d+(?:[.,]\d+)?(?:[eEdD][+-]?\d+)?)", re.IGNORECASE)
+    re_ratio = re.compile(r"^R\s*=\s*([+-]?\d+(?:[.,]\d+)?(?:[eEdD][+-]?\d+)?)", re.IGNORECASE)
 
+    # Сначала ищем явный маркер "Result vector", чтобы строки шапки с числами (напр. "40 30") не обрывали разбор
+    marker_idx: Optional[int] = None
     for idx, raw_line in enumerate(lines):
-        stripped = raw_line.strip()
+        if raw_line.strip().rstrip(":").lower() == "result vector":
+            marker_idx = idx
+            break
+
+    header_end = marker_idx if marker_idx is not None else len(lines)
+    for idx in range(header_end):
+        stripped = lines[idx].strip()
         if not stripped:
             continue
-
-        if stripped.lower() == "result vector":
-            data_start_idx = idx + 1
-            break
 
         if idx == 0 and re_timestamp.match(stripped):
             timestamp = stripped
@@ -516,9 +602,12 @@ def parse_dron_txt(file_path: Path) -> DiffractionData:
             continue
 
         # Если маркер "Result vector" отсутствует, определяем начало числовых данных напрямую
-        if _split_numeric_row(stripped) is not None:
+        if marker_idx is None and _split_numeric_row(stripped) is not None:
             data_start_idx = idx
             break
+
+    if marker_idx is not None:
+        data_start_idx = marker_idx + 1
 
     radiation = RadiationMetadata(lambda1=lam1, lambda2=lam2, lambdam=lamm, ratio=ratio)
 
@@ -545,6 +634,11 @@ def parse_dron_txt(file_path: Path) -> DiffractionData:
 
     if len(two_theta_list) < 2:
         raise ValueError(f"Слишком мало точек данных ({len(two_theta_list)}) в файле: {path}")
+    if esd_list and len(esd_list) != len(two_theta_list):
+        raise ValueError(
+            f"Непостоянное число столбцов (смешаны 2 и 3 колонки) в файле {path.name}: "
+            f"строк со столбцом σ={len(esd_list)} из {len(two_theta_list)}."
+        )
 
     two_theta = np.asarray(two_theta_list, dtype=np.float64)
     intensity = np.asarray(intensity_list, dtype=np.float64)
@@ -571,6 +665,7 @@ def parse_xy_xye(file_path: Path) -> DiffractionData:
     text, encoding = read_text_auto_encoding(path)
     lines = text.splitlines()
 
+    header_lines: list[str] = []
     two_theta_list: list[float] = []
     intensity_list: list[float] = []
     esd_list: list[float] = []
@@ -589,15 +684,18 @@ def parse_xy_xye(file_path: Path) -> DiffractionData:
             if "*/" not in stripped:
                 in_c_comment = True
             continue
-        if stripped[0] in ("#", "!", "'"):
+        if stripped[0] in ("#", "!", "'", ";"):
+            header_lines.append(stripped)
             continue
         if stripped.upper().startswith(("TITLE", "XYDATA")):
+            header_lines.append(stripped)
             continue
 
         row = _split_numeric_row(stripped)
         if row is None:
             if not two_theta_list:
                 # Возможная строка заголовка столбцов перед началом данных (например '2theta I')
+                header_lines.append(stripped)
                 continue
             raise ValueError(
                 f"Некорректная строка #{line_no} в файле {path.name}: {stripped!r}"
@@ -610,7 +708,13 @@ def parse_xy_xye(file_path: Path) -> DiffractionData:
 
     if len(two_theta_list) < 2:
         raise ValueError(f"Слишком мало точек данных ({len(two_theta_list)}) в файле: {path}")
+    if esd_list and len(esd_list) != len(two_theta_list):
+        raise ValueError(
+            f"Непостоянное число столбцов (смешаны 2 и 3 колонки) в файле {path.name}: "
+            f"строк со столбцом σ={len(esd_list)} из {len(two_theta_list)}."
+        )
 
+    radiation = _extract_radiation_from_lines(header_lines)
     two_theta = np.asarray(two_theta_list, dtype=np.float64)
     intensity = np.asarray(intensity_list, dtype=np.float64)
     has_esd = len(esd_list) == len(two_theta_list)
@@ -625,6 +729,7 @@ def parse_xy_xye(file_path: Path) -> DiffractionData:
         two_theta=two_theta,
         intensity=intensity,
         esd=esd,
+        radiation=radiation,
     )
 
 
@@ -674,6 +779,10 @@ def _parse_dat_gsas_bank(
             tth_list.append(nums[0] / 100.0)
             int_list.append(nums[1])
             esd_list.append(nums[2])
+        if n_chan > 0 and len(tth_list) < n_chan:
+            raise ValueError(
+                f"Усечённый блок GSAS FXYE в {path.name}: заявлено {n_chan} каналов, прочитано {len(tth_list)}."
+            )
         if n_chan > 0 and len(tth_list) > n_chan:
             tth_list = tth_list[:n_chan]
             int_list = int_list[:n_chan]
@@ -711,6 +820,11 @@ def _parse_dat_gsas_bank(
                 if nums is None:
                     raise ValueError(f"Некорректная строка данных GSAS BANK в {path.name}: {dline!r}")
                 flat_vals.extend(nums)
+            if n_chan > 0 and len(flat_vals) < 2 * n_chan:
+                raise ValueError(
+                    f"Усечённый блок GSAS ESD в {path.name}: заявлено {n_chan} каналов, "
+                    f"прочитано {len(flat_vals) // 2}."
+                )
             if n_chan > 0 and len(flat_vals) >= 2 * n_chan:
                 flat_vals = flat_vals[: 2 * n_chan]
             if len(flat_vals) < 4 or len(flat_vals) % 2 != 0:
@@ -759,6 +873,11 @@ def _parse_dat_gsas_bank(
 
             if len(std_intensities) < 2:
                 raise ValueError(f"Недостаточно точек данных GSAS STD ({len(std_intensities)}) в {path.name}.")
+            if n_chan > 0 and len(std_intensities) < n_chan:
+                raise ValueError(
+                    f"Усечённый блок GSAS STD в {path.name}: заявлено {n_chan} каналов, "
+                    f"прочитано {len(std_intensities)}."
+                )
             intensity_arr = np.asarray(std_intensities, dtype=np.float64)
             counts_arr = np.asarray(std_counts, dtype=np.float64)
             if np.any(counts_arr > 1.0):
@@ -877,7 +996,7 @@ def parse_dat(file_path: Path) -> DiffractionData:
     )
 
     is_monotonic_3col_xye = False
-    if is_step_candidate and all(len(r[1]) == 3 for r in numeric_rows):
+    if is_step_candidate and len(numeric_rows) >= 3 and all(len(r[1]) == 3 for r in numeric_rows):
         first_col = np.asarray([r[1][0] for r in numeric_rows], dtype=np.float64)
         col_diffs = np.diff(first_col)
         if np.all(col_diffs > 0) or np.all(col_diffs < 0):
@@ -892,6 +1011,11 @@ def parse_dat(file_path: Path) -> DiffractionData:
             raise ValueError(f"Слишком мало значений интенсивности ({len(values)}) в step-scan файле: {path}")
 
         n_expected = int(round((t_end - t_start) / step_hdr)) + 1
+        if len(numeric_rows) == 2 and n_expected > 20 and len(values) < 10:
+            raise ValueError(
+                f"Похоже на усечённый step-scan файл {path.name}: заявлено ~{n_expected} точек "
+                f"(2θ={t_start}..{t_end} шаг {step_hdr}), но найдена лишь 1 строка ({len(values)} значений)."
+            )
         if len(values) >= 4 and len(values) % 2 == 0 and n_expected >= 2:
             half = len(values) // 2
             if (
@@ -1008,7 +1132,7 @@ def save_as_xye(
         sigma_arr = np.sqrt(np.maximum(data.intensity, 1.0))
 
     for tth, inten, sig in zip(data.two_theta, data.intensity, sigma_arr):
-        body_lines.append(f"{tth:.6f} {inten:.6f} {sig:.6f}")
+        body_lines.append(f"{float(tth):.12g} {float(inten):.10g} {float(sig):.10g}")
 
     content = "\n".join(header_lines + body_lines) + "\n"
     output_path.write_text(content, encoding="ascii")
@@ -1068,6 +1192,7 @@ def parse_fullprof_irf(irf_path: Path) -> FullProfIRF:
     th_step: Optional[float] = None
     th_max: Optional[float] = None
     profile_coeffs: Optional[list[float]] = None
+    profile_rows: list[list[float]] = []
     tof_keywords_found: list[str] = []
 
     re_ireso = re.compile(r"ireso\s*=?\s*(\d+)", re.IGNORECASE)
@@ -1150,7 +1275,25 @@ def parse_fullprof_irf(irf_path: Path) -> FullProfIRF:
             except ValueError:
                 continue
             if len(nums) in (3, 4, 5, 6):
-                profile_coeffs = nums
+                padded_row = list(nums) + [0.0] * max(0, 6 - len(nums))
+                profile_rows.append(padded_row[:6])
+                if profile_coeffs is None:
+                    profile_coeffs = nums
+
+    if len(profile_rows) > 1:
+        first_row = profile_rows[0]
+        for extra_row in profile_rows[1:]:
+            if any(abs(a - b) > 1e-6 for a, b in zip(first_row, extra_row)):
+                raise ValueError(
+                    f"В файле {path.name} задано несколько несовпадающих наборов профильных коэффициентов "
+                    f"({len(profile_rows)} строк, например раздельные профили Kα1/Kα2), "
+                    "что не может быть однозначно сведено к одному .instprm."
+                )
+
+    if s_l < 0.0 or d_l < 0.0 or (s_l + d_l) < 0.0:
+        raise ValueError(
+            f"Отрицательные параметры асимметрии ASYM в {path.name}: S_L={s_l}, D_L={d_l}."
+        )
 
     if tof_keywords_found or ireso in (5, 6) or nprof in (9, 10, 13, 14):
         raise ValueError(
@@ -1208,10 +1351,13 @@ def convert_cthm_to_gsas_polariz(cthm: float) -> float:
     В FullProf: I_pol ~ (1 + CTHM * cos^2(2theta)) / (1 + CTHM).
     В GSAS-II (Azimuth = 0): I_pol ~ (1 - Polariz.) * cos^2(2theta) + Polariz.
     Отсюда: Polariz. = 1 / (1 + CTHM).
-    Для неполяризованного пучка CTHM = 1 -> Polariz. = 0.5 (не 1.0!).
+    - CTHM = 1 (неполяризованный рентген) -> Polariz. = 0.5.
+    - CTHM = 0 (нейтроны / отсутствие cos^2-члена) -> Polariz. = 1.0.
     """
-    if cthm <= 0.0:
-        return 0.5
+    if cthm < 0.0:
+        raise ValueError(f"Некорректный коэффициент поляризации CTHM = {cthm} (< 0).")
+    if abs(cthm) <= 1e-12:
+        return 1.0
     return 1.0 / (1.0 + cthm)
 
 
@@ -1298,11 +1444,65 @@ def _convert_nprof5_to_gsas_tch(irf: FullProfIRF) -> tuple[float, float, float, 
     return u_gsas, v_gsas, w_gsas, x_gsas, y_gsas, z_gsas
 
 
+def _evaluate_nprof5_tch_residuals(
+    irf: FullProfIRF,
+    u_gsas: float,
+    v_gsas: float,
+    w_gsas: float,
+    x_gsas: float,
+    y_gsas: float,
+    z_gsas: float,
+) -> tuple[float, float]:
+    """Оценивает максимальные невязки аппроксимации NPROF=5 -> TCH: (max|ΔH| в град, max|Δη|)."""
+    if abs(irf.shape_params[0]) > 1e-12 or abs(irf.shape_params[1]) > 1e-12:
+        eta0, x_eta = irf.shape_params[0], irf.shape_params[1]
+    else:
+        eta0, x_eta = irf.x_ins, irf.y_ins
+    if abs(eta0) < 1e-12 and abs(x_eta) < 1e-12:
+        return 0.0, 0.0
+
+    tth_min = max(float(irf.th_min if irf.th_min is not None else 10.0), 5.0)
+    tth_max = min(float(irf.th_max if irf.th_max is not None else 120.0), 135.0)
+    if tth_max <= tth_min:
+        tth_min, tth_max = 10.0, 120.0
+    two_theta = np.linspace(tth_min, tth_max, 200)
+    theta_rad = np.radians(0.5 * two_theta)
+    tan_th = np.tan(theta_rad)
+    sec_th = 1.0 / np.cos(theta_rad)
+
+    h_orig = np.sqrt(np.maximum(irf.u_ins * (tan_th**2) + irf.v_ins * tan_th + irf.w_ins, 1.0e-8))
+    eta_orig = np.clip(eta0 + x_eta * two_theta, 0.0, 1.0)
+
+    u_fp = u_gsas / GAUSS_FP_TO_GSAS
+    v_fp = v_gsas / GAUSS_FP_TO_GSAS
+    w_fp = w_gsas / GAUSS_FP_TO_GSAS
+    hg_fit = np.sqrt(np.maximum(u_fp * (tan_th**2) + v_fp * tan_th + w_fp, 0.0))
+    hl_fit = np.maximum(
+        (x_gsas / LORENTZ_FP_TO_GSAS) * sec_th
+        + (y_gsas / LORENTZ_FP_TO_GSAS) * tan_th
+        + (z_gsas / LORENTZ_FP_TO_GSAS),
+        0.0,
+    )
+    h_fit = (
+        hg_fit**5
+        + 2.69269 * (hg_fit**4) * hl_fit
+        + 2.42843 * (hg_fit**3) * (hl_fit**2)
+        + 4.47163 * (hg_fit**2) * (hl_fit**3)
+        + 0.07842 * hg_fit * (hl_fit**4)
+        + (hl_fit**5)
+    ) ** 0.2
+    with np.errstate(divide="ignore", invalid="ignore"):
+        r_fit = np.where(h_fit > 1e-12, hl_fit / h_fit, 0.0)
+    eta_fit = np.clip(1.36603 * r_fit - 0.47719 * (r_fit**2) + 0.11116 * (r_fit**3), 0.0, 1.0)
+    return float(np.max(np.abs(h_fit - h_orig))), float(np.max(np.abs(eta_fit - eta_orig)))
+
+
 def convert_irf_to_instprm(
     irf_path: Path,
     workspace_dir: Path = DEFAULT_WORKSPACE_DIR,
     radiation_override: Optional[RadiationMetadata] = None,
     output_name: Optional[str] = None,
+    data_two_theta_range: Optional[tuple[float, float]] = None,
 ) -> IRFConversionResult:
     """Конвертирует FullProf .irf (IRESO=1, NPROF=7 или NPROF=5) в GSAS-II .instprm (CW X-ray).
 
@@ -1310,6 +1510,7 @@ def convert_irf_to_instprm(
     и в нем указаны Lambda1 / Lambda2 / R, они имеют приоритет над значениями из .irf.
     """
     irf = parse_fullprof_irf(irf_path)
+    conv_warnings: list[str] = []
 
     # Приоритет длин волн: экспериментальный .txt / radiation_override > приборный .irf
     if radiation_override is not None and radiation_override.lambda1 is not None:
@@ -1362,8 +1563,36 @@ def convert_irf_to_instprm(
         note_xyz = ("100 * Y_FP (swap X<->Y!)", "100 * X_FP (swap X<->Y!)", "100 * Z_FP")
     else:
         u_gsas, v_gsas, w_gsas, x_gsas, y_gsas, z_gsas = _convert_nprof5_to_gsas_tch(irf)
+        max_dh, max_deta = _evaluate_nprof5_tch_residuals(
+            irf, u_gsas, v_gsas, w_gsas, x_gsas, y_gsas, z_gsas
+        )
+        conv_warnings.append(
+            f"Проекция NPROF=5 -> TCH: невязка аппроксимации max|ΔH| = {max_dh:.5f}°, max|Δη| = {max_deta:.4f}."
+        )
         note_uvw = ("NPROF=5 TCH projection", "NPROF=5 TCH projection", "NPROF=5 TCH projection")
         note_xyz = ("NPROF=5 TCH projection", "NPROF=5 TCH projection", "NPROF=5 TCH projection")
+
+    # Проверки согласованности длины волны и калибровочного диапазона THRG
+    if radiation_override is not None and radiation_override.lambda1 is not None:
+        if abs(float(radiation_override.lambda1) - float(irf.lambda1)) > 0.05:
+            conv_warnings.append(
+                f"Несовпадение длины волны: образец λ₁={float(radiation_override.lambda1):.5f} Å, "
+                f"а приборный файл {irf.source_path.name} откалиброван для λ₁={irf.lambda1:.5f} Å."
+            )
+    if data_two_theta_range is not None:
+        d_lo, d_hi = float(data_two_theta_range[0]), float(data_two_theta_range[1])
+        if (irf.th_min is not None and d_lo < irf.th_min - 1e-3) or (
+            irf.th_max is not None and d_hi > irf.th_max + 1e-3
+        ):
+            conv_warnings.append(
+                f"Диапазон дифрактограммы [{d_lo:.2f}°, {d_hi:.2f}°] выходит за пределы калибровки THRG "
+                f"[{irf.th_min if irf.th_min is not None else '?'}°, {irf.th_max if irf.th_max is not None else '?'}°] "
+                f"в файле {irf.source_path.name}."
+            )
+    if abs(irf.cthm) <= 1e-12:
+        conv_warnings.append(
+            "В файле .irf указано CTHM=0 (нейтронная/неполяризованная съёмка без cos²-фактора -> Polariz.=1.0)."
+        )
 
     # 3. Асимметрия: SH/L = S_L + D_L (при 0.0 -> безопасный малый минимум 0.002)
     raw_shl = irf.s_l + irf.d_l
@@ -1500,6 +1729,7 @@ def convert_irf_to_instprm(
         instprm=instprm,
         output_path=output_path,
         comparison_rows=comparison_rows,
+        warnings=conv_warnings,
     )
 
 
