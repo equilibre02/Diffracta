@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import os
 import sys
+import tempfile
 import tomllib
 from pathlib import Path
 
@@ -38,7 +39,7 @@ if os.name == "nt":
 
 from streamlit.testing.v1 import AppTest
 
-from core.dron_parser import DEFAULT_INSTRUMENTS_DIR, DEFAULT_SAMPLES_DIR, DEFAULT_WORKSPACE_DIR
+from core.dron_parser import DEFAULT_INSTRUMENTS_DIR, DEFAULT_SAMPLES_DIR
 from core.exporter import format_scientific_html as exporter_format_scientific_html
 from core.gsas_engine import RietveldSession
 from core.version import APP_NAME, APP_VERSION
@@ -204,7 +205,7 @@ def _check_styled_table_component() -> None:
     print("  OK | HTML-экранирование, format_scientific_html() и нативные таблицы работают корректно.")
 
 
-def _check_apptest_dark_and_light_full_flow() -> None:
+def _check_apptest_dark_and_light_full_flow(work_dir: Path) -> None:
     print("\n[4] Сквозной AppTest: онбординг, реальное уточнение и все 5 вкладок в Dark и Light:")
     at = AppTest.from_file(str(PROJECT_ROOT / "app.py"), default_timeout=90)
     at.run()
@@ -229,7 +230,7 @@ def _check_apptest_dark_and_light_full_flow() -> None:
     # Загружаем фикстуру и выполняем 1 шаг реального уточнения GSAS-II
     sess = RietveldSession(
         session_name="stage11_visual_ui",
-        workspace_root=DEFAULT_WORKSPACE_DIR,
+        workspace_root=work_dir,
     )
     sess.load_data(
         data_path=DEFAULT_SAMPLES_DIR / "ZIF-8 3.1.txt",
@@ -296,7 +297,7 @@ def _check_apptest_dark_and_light_full_flow() -> None:
     print("  OK | Стартовый онбординг, 5 вкладок, нативные таблицы .rp-table, Шаг 5 и Dark <-> Light пройдены.")
 
 
-def test_stage11_visual_and_light_theme() -> None:
+def test_stage11_visual_and_light_theme(tmp_path: Path) -> None:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
 
@@ -307,7 +308,7 @@ def test_stage11_visual_and_light_theme() -> None:
     _check_themes_and_css_coverage()
     _check_no_color_emojis()
     _check_styled_table_component()
-    _check_apptest_dark_and_light_full_flow()
+    _check_apptest_dark_and_light_full_flow(tmp_path)
 
     print("\n" + "=" * 90)
     print("ВСЕ ПРОВЕРКИ ЭТАПА 11 ПРОЙДЕНЫ УСПЕШНО (0 ОШИБОК)")
@@ -315,4 +316,5 @@ def test_stage11_visual_and_light_theme() -> None:
 
 
 if __name__ == "__main__":
-    test_stage11_visual_and_light_theme()
+    with tempfile.TemporaryDirectory(prefix="diffracta_stage11_") as _tmp:
+        test_stage11_visual_and_light_theme(Path(_tmp))

@@ -1,4 +1,4 @@
-"""Автотест верификации Этапа 7 (RietveldPilot).
+"""Автотест верификации Этапа 7 (Diffracta).
 
 Проверяет на реальном GSASIIscriptable и AppTest:
 1. Открытие/восстановление сохраненных сессий (`load_existing_session`, `load_gpx`, `history_meta.json`, Undo).
@@ -18,6 +18,7 @@ import math
 import os
 import shutil
 import sys
+import tempfile
 import zipfile
 from pathlib import Path
 
@@ -38,7 +39,6 @@ from core.diagnostics import DiagnosticSeverity, analyze_refinement, humanize_gs
 from core.dron_parser import (
     DEFAULT_INSTRUMENTS_DIR,
     DEFAULT_SAMPLES_DIR,
-    DEFAULT_WORKSPACE_DIR,
     convert_irf_to_instprm,
     parse_fullprof_irf,
 )
@@ -52,16 +52,17 @@ from core.exporter import (
 )
 from core.glossary import get_glossary_entry
 from core.gsas_engine import RietveldSession, list_saved_sessions, load_gsasii_scriptable
+from ui.sidebar import resolve_workspace_dir
 
 
-def _check_session_persistence_and_reopen() -> None:
+def _check_session_persistence_and_reopen(work_dir: Path) -> None:
     print("\n[1] Проверка сохранения и повторного открытия сессии .gpx + истории Undo:")
     sess_name = "stage7_persist_src"
-    sess_dir = DEFAULT_WORKSPACE_DIR / sess_name
+    sess_dir = work_dir / sess_name
     if sess_dir.exists():
         shutil.rmtree(sess_dir)
 
-    sess = RietveldSession(sess_name, workspace_root=DEFAULT_WORKSPACE_DIR)
+    sess = RietveldSession(sess_name, workspace_root=work_dir)
     sess.load_data(
         DEFAULT_SAMPLES_DIR / "ZIF-8 3.1.txt",
         irf_path=DEFAULT_INSTRUMENTS_DIR / "Al2O3_250mkm.irf",
@@ -79,10 +80,10 @@ def _check_session_persistence_and_reopen() -> None:
     assert sess.history_meta_path.exists(), "Не создан history/history_meta.json!"
     meta = json.loads(sess.history_meta_path.read_text(encoding="utf-8"))
     assert len(meta["records"]) == 3
-    assert sess_name in list_saved_sessions(DEFAULT_WORKSPACE_DIR)
+    assert sess_name in list_saved_sessions(work_dir)
 
     # Повторно открываем сессию в совершенно новом объекте RietveldSession
-    reopened = RietveldSession(workspace_root=DEFAULT_WORKSPACE_DIR)
+    reopened = RietveldSession(workspace_root=work_dir)
     res_loaded = reopened.load_existing_session(sess_name)
     assert res_loaded is not None
     assert math.isclose(res_loaded.metrics.rwp, r2.metrics.rwp, abs_tol=1e-6)
@@ -101,10 +102,10 @@ def _check_session_persistence_and_reopen() -> None:
 
     # Восстанавливаем 2-й шаг в stage7_persist_src для последующего теста AppTest
     sess.load_existing_session(sess_name)  # проверяем импорт копии без history
-    ext_dir = DEFAULT_WORKSPACE_DIR / "stage7_external_import"
+    ext_dir = work_dir / "stage7_external_import"
     if ext_dir.exists():
         shutil.rmtree(ext_dir)
-    ext_sess = RietveldSession("stage7_external_import", workspace_root=DEFAULT_WORKSPACE_DIR)
+    ext_sess = RietveldSession("stage7_external_import", workspace_root=work_dir)
     ext_res = ext_sess.load_gpx(r1.step_id and sess.history_dir / "step_001.gpx", copy_into_session=True)
     assert ext_res is not None
     assert len(ext_sess.get_history()) == 1
@@ -112,13 +113,13 @@ def _check_session_persistence_and_reopen() -> None:
     print(f"  OK | Сессия {sess_name!r} повторно открыта (Rwp={res_loaded.metrics.rwp:.2f}%, 3 чекпоинта, Undo/импорт работают).")
 
 
-def _check_convergence_rf_and_critic() -> None:
+def _check_convergence_rf_and_critic(work_dir: Path) -> None:
     print("\n[2] Проверка Max shift/sig, R_F / R_F^2 и предупреждения NOT_CONVERGED:")
     entry = get_glossary_entry("max_shift_esd")
     assert entry.stage == "Управление уточнением"
     assert "ZIF-8" not in entry.physics and "MOF" not in entry.risks_and_correlations
 
-    sess = RietveldSession("stage7_conv_check", workspace_root=DEFAULT_WORKSPACE_DIR)
+    sess = RietveldSession("stage7_conv_check", workspace_root=work_dir)
     sess.load_data(
         DEFAULT_SAMPLES_DIR / "ZIF-8 3.1.txt",
         irf_path=DEFAULT_INSTRUMENTS_DIR / "Al2O3_250mkm.irf",
@@ -153,9 +154,9 @@ def _check_convergence_rf_and_critic() -> None:
     )
 
 
-def _check_atomic_esd_export_and_coupled_uiso() -> None:
+def _check_atomic_esd_export_and_coupled_uiso(work_dir: Path) -> None:
     print("\n[3] Проверка атомных ESD в get_atoms(), экспорта atoms.* и связанного U_iso (Equiv):")
-    sess = RietveldSession("stage7_coupled_uiso", workspace_root=DEFAULT_WORKSPACE_DIR)
+    sess = RietveldSession("stage7_coupled_uiso", workspace_root=work_dir)
     sess.load_data(
         DEFAULT_SAMPLES_DIR / "ZIF-8 3.1.txt",
         irf_path=DEFAULT_INSTRUMENTS_DIR / "Al2O3_250mkm.irf",
@@ -213,7 +214,7 @@ def _check_atomic_esd_export_and_coupled_uiso() -> None:
     # Дополнительно проверяем координатные ESD на эталоне PbSO4 (если доступен в GSAS-II)
     testinp_dir = Path(sys.prefix) / "GSAS-II" / "tests" / "testinp"
     if (testinp_dir / "PBSO4.XRA").exists() and (testinp_dir / "PbSO4-Wyckoff.cif").exists():
-        pb_dir = DEFAULT_WORKSPACE_DIR / "stage7_pbso4_atoms"
+        pb_dir = work_dir / "stage7_pbso4_atoms"
         pb_dir.mkdir(parents=True, exist_ok=True)
         G2sc, _ = load_gsasii_scriptable()
         gpx_pb = G2sc.G2Project(newgpx=str(pb_dir / "pb_atoms.gpx"))
@@ -225,7 +226,7 @@ def _check_atomic_esd_export_and_coupled_uiso() -> None:
         ph0.set_refinements({"Cell": True, "Atoms": {"all": "XU"}})
         gpx_pb.set_Controls("cycles", 5)
         gpx_pb.do_refinements([{}])
-        pb_sess = RietveldSession("stage7_pbso4_atoms", workspace_root=DEFAULT_WORKSPACE_DIR)
+        pb_sess = RietveldSession("stage7_pbso4_atoms", workspace_root=work_dir)
         pb_sess.load_gpx(pb_dir / "pb_atoms.gpx", copy_into_session=False)
         pb_atoms = pb_sess.get_atoms("PbSO4")
         assert any(a.x_esd is not None and a.x_esd > 0 for a in pb_atoms), (
@@ -239,9 +240,9 @@ def _check_atomic_esd_export_and_coupled_uiso() -> None:
     )
 
 
-def _check_irf_nprof5_and_errors() -> None:
+def _check_irf_nprof5_and_errors(work_dir: Path) -> None:
     print("\n[4] Проверка парсера .irf для NPROF=5 и диагностики неподдерживаемых профилей:")
-    irf_dir = DEFAULT_WORKSPACE_DIR / "stage7_irf_tests"
+    irf_dir = work_dir / "stage7_irf_tests"
     irf_dir.mkdir(parents=True, exist_ok=True)
 
     # 4.1 NPROF=5 (CW X-ray pseudo-Voigt -> TCH-проекция в GSAS-II)
@@ -268,7 +269,7 @@ def _check_irf_nprof5_and_errors() -> None:
     assert conv5.instprm.W > 0 and conv5.instprm.X > 0 and math.isclose(conv5.instprm.sh_l, 0.02, abs_tol=1e-6)
 
     # Загружаем сконвертированный NPROF=5 .instprm в реальный GSASIIscriptable проект
-    sess5 = RietveldSession("stage7_irf5_gsas", workspace_root=DEFAULT_WORKSPACE_DIR)
+    sess5 = RietveldSession("stage7_irf5_gsas", workspace_root=work_dir)
     data5 = sess5.load_data(DEFAULT_SAMPLES_DIR / "ZIF-8 3.1.txt", irf_path=nprof5_path, max_cycles=2)
     assert data5.num_points == 5195
 
@@ -305,10 +306,15 @@ def _check_irf_nprof5_and_errors() -> None:
     print("  OK | NPROF=5 TCH-конвертация и загрузка в GSAS-II работают; TOF/IRESO!=1 корректно отклоняются.")
 
 
-def _check_ui_open_existing_session_apptest() -> None:
+def _check_ui_open_existing_session_apptest(work_dir: Path) -> None:
     print("\n[5] Сквозной тест открытия сохраненной сессии через UI (AppTest):")
-    # Убеждаемся, что у stage7_persist_src оба шага на месте перед тестом UI
-    sess_rebuild = RietveldSession("stage7_persist_src", workspace_root=DEFAULT_WORKSPACE_DIR)
+    # Убеждаемся, что у stage7_persist_src оба шага на месте в изолированном UI-workspace
+    ui_ws = resolve_workspace_dir()
+    if ui_ws.resolve() == (PROJECT_ROOT / "workspace").resolve():
+        ui_ws = work_dir / "_ui_ws"
+        ui_ws.mkdir(parents=True, exist_ok=True)
+        os.environ["DIFFRACTA_WORKSPACE_DIR"] = str(ui_ws)
+    sess_rebuild = RietveldSession("stage7_persist_src", workspace_root=ui_ws)
     sess_rebuild.load_data(
         DEFAULT_SAMPLES_DIR / "ZIF-8 3.1.txt",
         irf_path=DEFAULT_INSTRUMENTS_DIR / "Al2O3_250mkm.irf",
@@ -346,19 +352,19 @@ def _check_ui_open_existing_session_apptest() -> None:
     print("  OK | Открытие сохраненной сессии из UI, пересчет Критика и последующий Undo работают без ошибок.")
 
 
-def test_stage7() -> None:
+def test_stage7(tmp_path: Path) -> None:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
 
     print("=" * 88)
-    print("RIETVELDPILOT — ВЕРИФИКАЦИЯ ЭТАПА 7 (Сессии, R_F, Сходимость, ESD, Equiv, IRF, pytest)")
+    print("DIFFRACTA — ВЕРИФИКАЦИЯ ЭТАПА 7 (Сессии, R_F, Сходимость, ESD, Equiv, IRF, pytest)")
     print("=" * 88)
 
-    _check_session_persistence_and_reopen()
-    _check_convergence_rf_and_critic()
-    _check_atomic_esd_export_and_coupled_uiso()
-    _check_irf_nprof5_and_errors()
-    _check_ui_open_existing_session_apptest()
+    _check_session_persistence_and_reopen(tmp_path)
+    _check_convergence_rf_and_critic(tmp_path)
+    _check_atomic_esd_export_and_coupled_uiso(tmp_path)
+    _check_irf_nprof5_and_errors(tmp_path)
+    _check_ui_open_existing_session_apptest(tmp_path)
 
     print("\n" + "=" * 88)
     print("ВСЕ ПРОВЕРКИ ЭТАПА 7 ПРОЙДЕНЫ УСПЕШНО (0 ОШИБОК)")
@@ -366,4 +372,5 @@ def test_stage7() -> None:
 
 
 if __name__ == "__main__":
-    test_stage7()
+    with tempfile.TemporaryDirectory(prefix="diffracta_stage7_") as _tmp:
+        test_stage7(Path(_tmp))

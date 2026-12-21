@@ -905,16 +905,6 @@ li[role="option"][aria-selected="true"] {{
     margin-top: 2px;
 }}
 
-.rp-delta-good {{
-    color: var(--rp-delta-good);
-    font-weight: 600;
-}}
-
-.rp-delta-bad {{
-    color: var(--rp-delta-bad);
-    font-weight: 600;
-}}
-
 /* Минималистичная статус-пилюля с цветной точкой 6px */
 .rp-status-pill {{
     display: inline-flex;

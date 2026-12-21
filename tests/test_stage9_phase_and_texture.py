@@ -1,4 +1,4 @@
-"""Автотест верификации Этапа 9 (RietveldPilot — пики эксперимента, предпросмотр штрихов, текстура Fo2/Fc2).
+"""Автотест верификации Этапа 9 (Diffracta — пики эксперимента, предпросмотр штрихов, текстура Fo2/Fc2).
 
 Проверяет:
 1. Поиск пиков эксперимента (detect_experimental_peaks) на реальном ZIF-8 3.1.txt и на
@@ -22,6 +22,7 @@ import math
 import os
 import shutil
 import sys
+import tempfile
 from pathlib import Path
 
 import numpy as np
@@ -43,7 +44,6 @@ from core.diagnostics import DiagnosticSeverity, analyze_refinement
 from core.dron_parser import (
     DEFAULT_INSTRUMENTS_DIR,
     DEFAULT_SAMPLES_DIR,
-    DEFAULT_WORKSPACE_DIR,
     parse_dron_txt,
 )
 from core.gsas_engine import (
@@ -312,7 +312,7 @@ def _check_reflist_fo2_fc2_texture_and_critic(work_dir: Path) -> None:
     )
 
 
-def _check_ui_apptest_preview_and_texture() -> None:
+def _check_ui_apptest_preview_and_texture(work_dir: Path) -> None:
     print("\n[4] Сквозной UI-тест (AppTest): штрихи до уточнения, непокрытые пики и ось March–Dollase:")
     at = AppTest.from_file(str(PROJECT_ROOT / "app.py"), default_timeout=90)
     at.run()
@@ -322,7 +322,7 @@ def _check_ui_apptest_preview_and_texture() -> None:
     assert not any(b.key == "btn_load_demo" for b in at.sidebar.button)
     demo_sess = RietveldSession(
         session_name=at.session_state["rp_session_name"],
-        workspace_root=DEFAULT_WORKSPACE_DIR,
+        workspace_root=work_dir,
     )
     demo_sess.load_data(
         data_path=DEFAULT_SAMPLES_DIR / "ZIF-8 3.1.txt",
@@ -379,23 +379,21 @@ def _check_ui_apptest_preview_and_texture() -> None:
     )
 
 
-def test_stage9_phase_and_texture() -> None:
+def test_stage9_phase_and_texture(tmp_path: Path) -> None:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
 
     print("=" * 90)
-    print("RIETVELDPILOT — ВЕРИФИКАЦИЯ ЭТАПА 9 (Поиск пиков, предпросмотр штрихов, текстура Fo²/Fc²)")
+    print("DIFFRACTA — ВЕРИФИКАЦИЯ ЭТАПА 9 (Поиск пиков, предпросмотр штрихов, текстура Fo²/Fc²)")
     print("=" * 90)
 
-    work_dir = DEFAULT_WORKSPACE_DIR / "stage9_phase_texture_test"
-    if work_dir.exists():
-        shutil.rmtree(work_dir, ignore_errors=True)
+    work_dir = tmp_path / "stage9_phase_texture_test"
     work_dir.mkdir(parents=True, exist_ok=True)
 
     _check_experimental_peak_detection(work_dir)
     _check_preview_phase_reflections_before_refinement(work_dir)
     _check_reflist_fo2_fc2_texture_and_critic(work_dir)
-    _check_ui_apptest_preview_and_texture()
+    _check_ui_apptest_preview_and_texture(work_dir)
 
     print("\n" + "=" * 90)
     print("ВСЕ ПРОВЕРКИ ЭТАПА 9 ПРОЙДЕНЫ УСПЕШНО (0 ОШИБОК)")
@@ -403,4 +401,5 @@ def test_stage9_phase_and_texture() -> None:
 
 
 if __name__ == "__main__":
-    test_stage9_phase_and_texture()
+    with tempfile.TemporaryDirectory(prefix="diffracta_stage9_") as _tmp:
+        test_stage9_phase_and_texture(Path(_tmp))

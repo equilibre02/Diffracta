@@ -4,6 +4,28 @@
 Формат основан на [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/),
 нумерация версий соответствует [Semantic Versioning](https://semver.org/).
 
+## [1.1.0] — 2026-12-21
+
+Крупный стабилизационный и архитектурный релиз **Diffracta** (Волны 1–3, Этапы 14–16): закрыты все 9 критических блокеров `P0`, все 22 пункта `P1` и все 7 пунктов `P2` аудита при полной совместимости среды (`ENV_SCHEMA_VERSION = 1` — портативные пользователи v1.0.0 обновляются через `update.bat` за 5 секунд без повторного скачивания `env/`).
+
+### Исправлено и усилено (Волна 1 — P0, Этап 14)
+- **Излучение и монохроматичность (`core/dron_parser.py`, `core/gsas_engine.py`, `core/exporter.py`):** явный флаг `monochromatic: bool`, генерация одноволнового `.instprm` (`Lam:`) без подмешивания чужой $K\alpha_2$ и синхронизация метаданных отчётов с фактическими `hist.InstrumentParameters`.
+- **Разделение Le Bail и Ритвельда:** обнуление структурных метрик (`R_F`, `R_F^2`, `F_c^2`, QPA) в Le Bail, скрытие фиктивной таблицы текстуры и исключение `atoms_*` / `refined_*.cif` из ZIP-пакета Le Bail.
+- **Честный QPA и флаг устаревания (`rp_result_stale`):** отказ от фабрикации `50/50%` в `_compute_weight_fractions_pct()` с диагностикой `QPA_UNAVAILABLE`; автоматическая блокировка экспорта до повторного расчёта при любой мутации модели.
+- **Надёжность сессий и парсеров:** транслитерация + SHA-1 суффикс для не-ASCII имён сессий, атомарная staging-загрузка `.gpx`/данных, корректный разбор 8-символьных полей GSAS `CONST STD` (`I2, I6`) и честное отклонение неоднозначных 2-значных `INS=1`; расчёт `max_shift_esd` строго по последнему циклу.
+- **Безопасность обновлений (`scripts/apply_update.py`, `core/updater.py`, `update.bat`):** атомарные бэкапы с SHA-256 манифестом, полная верификация при откате, HTTPS allowlist GitHub, обязательный `SHA256SUMS.txt`, защита от zip-bomb и отложенная замена `update.bat.new` только при `EXIT_CODE=0`.
+- **UX:** поле «Начальный SH/L» на Шаге 3 и мягкое предупреждение при добавлении крупной фазы `P 1` (`> 50` атомов).
+
+### Улучшено (Волна 2 — P1, Этап 15)
+- **Физика и статистика:** оценка пуассоновского отношения дисперсий $\sigma^2/I$ (`NON_POISSON_COUNTS`), точное распространение ковариации для `s.u.(U_eq)`, автоперевод `A → I` при включении `U_iso`, согласованный $R_{\text{exp}} = R_{\text{wp}}/\text{GOF}$, обнуление неактивных `Shift`/`DisplaceX`/`Transparency` при смене геометрии, симметрийно фиксированные углы ячейки, маскирование `excluded_regions` и учёт $K\alpha_2$ в поиске пиков, защита текстуры от единичных выбросов и критерий $3\sigma$ для `March–Dollase`.
+- **Парсеры и «Научный критик»:** Fortran `D/d`, приоритетный якорь `Result vector:`, строгий `CTHM=0 → Polariz.=1.0`, диагностика расхождения $\lambda$/`NPROF=5`/`THRG`, новые проверки `NON_FINITE_VALUES`, `RWP_INCOMPARABLE_STEPS`, `PROFILE_DEGENERACY`, `NEGATIVE_TRANSPARENCY`.
+- **Движок, экспорт и устойчивость:** потоковая блокировка `_GSAS_LOCK`, атомарный `history_meta.json`, персистентность `DiffractaRefineScale`, изоляция фаз в многогистограммном `.gpx`, однопроходный `_escape_latex()`, разрывы и штриховка `excluded_regions` в Matplotlib, столбцы `used_in_fit`/`sigma`/`weight` в `fit_curves.csv`, научная нотация `format_val_esd()` (Acta Cryst. C §2.15), SemVer 2.0.0 pre-release, закрепление `pyarrow>=15,<23`, проверка `pyarrow`+`GSAS-II` в `self-check` и дружелюбный экран `EngineError`.
+
+### Оптимизировано и доведено до релиза (Волна 3 — P2, Этап 16)
+- **Производительность и кэширование UI (`core/gsas_engine.py`, `core/exporter.py`, `ui/components.py`, `ui/sidebar.py`):** лёгкий `get_ui_flags_snapshot()` без тяжёлого `get_results()` в сайдбаре; ленивая генерация быстрого HTML-отчёта во вкладке «Результаты и фазы» по кнопке; переиспользование уже вычисленных таблиц в `build_export_bundle_artifacts()`; автоинвалидация кэша Шага 5 при изменении DPI/стиля/диапазона/чекбоксов.
+- **Гигиена диска и рефакторинг (`core/gsas_engine.py`, `ui/sidebar.py`, `core/diagnostics.py`, `ui/plots.py`, `ui/styles.py`, `core/glossary.py`):** единый временный `_in_progress_backup.gpx` вместо накопления `pre_step_*.gpx`; декомпозиция `render_sidebar()` на 7 функций и `RietveldCritic.analyze()` на 9 чекеров; перевод штрихов Брэгга и непокрытых пиков в SVG `go.Scatter`; удаление мёртвого CSS и `get_glossary_keys()`; уточнение формул Hill–Howard/GSAS-II, Levenberg–Marquardt и Bérar–Lelann ($3\sqrt{2}\cdot\sigma$) в справочнике.
+- **Унификация Windows-скриптов и тестирование (`scripts/find_env.bat`, `run.bat`, `update.bat`, `install.bat`, `tests/`, `.github/workflows/ci.yml`):** единый помощник `scripts/find_env.bat` (без `EnableDelayedExpansion`, строго CRLF без BOM, поддержка `conda-unpack` и `where conda/mamba`); полная изоляция всех автотестов в `tmp_path` (`tests/conftest.py`, `pytest.ini`); независимый от GSAS-II набор `tests/unit/test_core_unit.py` и GitHub Actions CI.
+
 ## [1.0.0] — 2026-12-18
 
 Первый публичный стабильный релиз **Diffracta** — локального автономного приложения для пошагового полнопрофильного уточнения порошковых рентгенограмм (PXRD) на базе официального расчётного движка **GSAS-II (`GSASIIscriptable`)**.

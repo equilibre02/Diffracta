@@ -1,4 +1,4 @@
-"""Автотест верификации Этапа 3 (RietveldPilot — core/glossary.py и core/diagnostics.py).
+"""Автотест верификации Этапа 3 (Diffracta — core/glossary.py и core/diagnostics.py).
 
 Проверяет:
 1. Полноту научного справочника core/glossary.py (все 21 обязательный ключ и все поля).
@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import copy
 import sys
+import tempfile
 from pathlib import Path
 
 import numpy as np
@@ -30,7 +31,7 @@ from core.diagnostics import (
     format_diagnostics_report,
     humanize_gsas_param,
 )
-from core.dron_parser import DEFAULT_INSTRUMENTS_DIR, DEFAULT_SAMPLES_DIR, DEFAULT_WORKSPACE_DIR
+from core.dron_parser import DEFAULT_INSTRUMENTS_DIR, DEFAULT_SAMPLES_DIR
 from core.glossary import (
     GLOSSARY,
     REQUIRED_GLOSSARY_KEYS,
@@ -148,13 +149,13 @@ def _check_glossary_completeness() -> None:
     print(f"  OK | Все {len(REQUIRED_GLOSSARY_KEYS)} обязательных универсальных карточек присутствуют и заполнены.")
 
 
-def _check_real_zif8_critic() -> None:
+def _check_real_zif8_critic(work_dir: Path) -> None:
     print("\n[2] Аудит реальных шагов уточнения ZIF-8 3.1.txt через RietveldSession + Критик:")
     data_txt = DEFAULT_SAMPLES_DIR / "ZIF-8 3.1.txt"
     cif_path = DEFAULT_SAMPLES_DIR / "zif-8.cif"
     irf_path = DEFAULT_INSTRUMENTS_DIR / "Al2O3_250mkm.irf"
 
-    sess = RietveldSession("stage3_critic_zif8", workspace_root=DEFAULT_WORKSPACE_DIR)
+    sess = RietveldSession("stage3_critic_zif8", workspace_root=work_dir)
     sess.load_data(data_txt, irf_path=irf_path, max_cycles=15)
     sess.add_phase(cif_path, name="ZIF-8")
 
@@ -317,16 +318,16 @@ def _check_synthetic_edge_cases() -> None:
     print("  OK | Все синтетические пороговые правила, универсальность и humanize_gsas_param работают точно.")
 
 
-def test_stage3() -> None:
+def test_stage3(tmp_path: Path) -> None:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
 
     print("=" * 84)
-    print("RIETVELDPILOT — ВЕРИФИКАЦИЯ ЭТАПА 3 (core/glossary.py и core/diagnostics.py)")
+    print("DIFFRACTA — ВЕРИФИКАЦИЯ ЭТАПА 3 (core/glossary.py и core/diagnostics.py)")
     print("=" * 84)
 
     _check_glossary_completeness()
-    _check_real_zif8_critic()
+    _check_real_zif8_critic(tmp_path)
     _check_synthetic_edge_cases()
 
     print("\n" + "=" * 84)
@@ -335,4 +336,5 @@ def test_stage3() -> None:
 
 
 if __name__ == "__main__":
-    test_stage3()
+    with tempfile.TemporaryDirectory(prefix="diffracta_stage3_") as _tmp:
+        test_stage3(Path(_tmp))

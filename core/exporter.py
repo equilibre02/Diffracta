@@ -1117,6 +1117,9 @@ def _resolve_report_context(
     session: RietveldSession,
     result: RefinementResult,
     issues: Optional[list[DiagnosticIssue]],
+    summary_rows: Optional[list[SummaryRow]] = None,
+    atom_rows: Optional[list[AtomTableRow]] = None,
+    radiation: Optional[RadiationMetadata] = None,
 ) -> dict[str, Any]:
     """Собирает единый контекст метаданных, фаз, атомов, Критика и истории для сводного отчета."""
     data = session.diffraction_data
@@ -1128,7 +1131,9 @@ def _resolve_report_context(
     source_file = data.source_path.name if data is not None else "—"
     source_format = data.source_format if data is not None else "—"
 
-    radiation: Optional[RadiationMetadata] = resolve_session_radiation(session)
+    resolved_rad: Optional[RadiationMetadata] = (
+        radiation if radiation is not None else resolve_session_radiation(session)
+    )
 
     excluded = list(result.excluded_regions)
     if not excluded and session.gpx is not None:
@@ -1138,7 +1143,16 @@ def _resolve_report_context(
     history = session.get_history() if session.gpx is not None else []
     phase_name_map = {ph.phase_id: ph.name for ph in result.phases.values()}
     active_phases = [ph for ph in result.phases.values() if ph.active]
-    atom_rows = build_atoms_rows(result, active_only=True) if result.mode != "lebail" else []
+    resolved_atom_rows = (
+        list(atom_rows)
+        if atom_rows is not None
+        else (build_atoms_rows(result, active_only=True) if result.mode != "lebail" else [])
+    )
+    resolved_summary_rows = (
+        list(summary_rows)
+        if summary_rows is not None
+        else build_summary_rows(result, sample_name=sample_name, radiation=resolved_rad)
+    )
 
     return {
         "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
@@ -1146,14 +1160,14 @@ def _resolve_report_context(
         "sample_name": sample_name,
         "source_file": source_file,
         "source_format": source_format,
-        "radiation": radiation,
+        "radiation": resolved_rad,
         "excluded_regions": excluded,
         "issues": resolved_issues,
         "history": history,
         "phase_name_map": phase_name_map,
         "active_phases": active_phases,
-        "atom_rows": atom_rows,
-        "summary_rows": build_summary_rows(result, sample_name=sample_name, radiation=radiation),
+        "atom_rows": resolved_atom_rows,
+        "summary_rows": resolved_summary_rows,
     }
 
 
@@ -1216,9 +1230,19 @@ def export_analysis_report_markdown(
     result: RefinementResult,
     issues: Optional[list[DiagnosticIssue]] = None,
     output_path: Optional[Path] = None,
+    summary_rows: Optional[list[SummaryRow]] = None,
+    atom_rows: Optional[list[AtomTableRow]] = None,
+    radiation: Optional[RadiationMetadata] = None,
 ) -> str:
     """Формирует единый самодостаточный аналитический отчёт в формате Markdown."""
-    ctx = _resolve_report_context(session, result, issues)
+    ctx = _resolve_report_context(
+        session,
+        result,
+        issues,
+        summary_rows=summary_rows,
+        atom_rows=atom_rows,
+        radiation=radiation,
+    )
     m = result.metrics
     rad: Optional[RadiationMetadata] = ctx["radiation"]
     excl_list: list[tuple[float, float]] = ctx["excluded_regions"]
@@ -1376,9 +1400,19 @@ def export_analysis_report_html(
     show_background: bool = True,
     show_metrics_box: bool = True,
     output_path: Optional[Path] = None,
+    summary_rows: Optional[list[SummaryRow]] = None,
+    atom_rows: Optional[list[AtomTableRow]] = None,
+    radiation: Optional[RadiationMetadata] = None,
 ) -> bytes:
     """Формирует самодостаточный печатный HTML-отчёт (без внешних CDN) со встроенным графиком PNG."""
-    ctx = _resolve_report_context(session, result, issues)
+    ctx = _resolve_report_context(
+        session,
+        result,
+        issues,
+        summary_rows=summary_rows,
+        atom_rows=atom_rows,
+        radiation=radiation,
+    )
     m = result.metrics
     rad: Optional[RadiationMetadata] = ctx["radiation"]
 
@@ -1726,7 +1760,14 @@ def build_export_bundle_artifacts(
     atoms_tex_bytes = export_atoms_latex(atom_rows).encode("utf-8") if atom_rows else b""
 
     fit_curves_bytes = export_fit_curves_csv(result)
-    report_md_bytes = export_analysis_report_markdown(session, result, issues=issues).encode("utf-8")
+    report_md_bytes = export_analysis_report_markdown(
+        session,
+        result,
+        issues=issues,
+        summary_rows=rows,
+        atom_rows=atom_rows,
+        radiation=radiation,
+    ).encode("utf-8")
     report_html_bytes = export_analysis_report_html(
         session,
         result,
@@ -1737,6 +1778,9 @@ def build_export_bundle_artifacts(
         two_theta_range=two_theta_range,
         show_background=show_background,
         show_metrics_box=show_metrics_box,
+        summary_rows=rows,
+        atom_rows=atom_rows,
+        radiation=radiation,
     )
 
     with tempfile.TemporaryDirectory(prefix="diffracta_bundle_") as tmp_dir_str:
@@ -1769,10 +1813,13 @@ def build_export_bundle_artifacts(
                 zf.writestr(cif_name, cif_data)
             if not is_lebail:
                 used_atom_slugs_lower: set[str] = set()
+                atom_rows_by_phase: dict[str, list[AtomTableRow]] = {}
+                for ar in atom_rows:
+                    atom_rows_by_phase.setdefault(ar.phase, []).append(ar)
                 for ph in result.phases.values():
                     if not ph.active or ph.lebail or not ph.atoms:
                         continue
-                    ph_rows = build_atoms_rows(result, phase_name=ph.name, active_only=False)
+                    ph_rows = atom_rows_by_phase.get(ph.name) or []
                     if not ph_rows:
                         continue
                     safe_ph = _unique_phase_slug(ph.name, int(ph.phase_id), used_atom_slugs_lower)

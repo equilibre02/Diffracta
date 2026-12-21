@@ -109,7 +109,6 @@ def _resolve_portable_env_dir(project_root: Path, explicit_env_dir: Optional[Pat
 
     candidates = [
         project_root / "dist" / f"{APP_NAME}_Portable" / "env",
-        project_root / "dist" / "RietveldPilot_Portable" / "env",
         project_root / "env",
     ]
     for cand in candidates:

@@ -76,7 +76,7 @@ def _check_release_files_and_docs() -> None:
 
 def _check_bat_crlf_and_install_check_only() -> None:
     print("\n[2] Проверка CRLF (без BOM) для всех .bat и запуска cmd /c install.bat --check-only:")
-    for bat_name in ("run.bat", "update.bat", "install.bat"):
+    for bat_name in ("run.bat", "update.bat", "install.bat", "scripts/find_env.bat"):
         bat_path = PROJECT_ROOT / bat_name
         assert bat_path.is_file(), f"Отсутствует {bat_name}!"
         raw = bat_path.read_bytes()
@@ -132,6 +132,7 @@ def _check_build_release_and_apply_update_e2e() -> None:
                 "ui/styles.py",
                 "scripts/apply_update.py",
                 "scripts/build_release.py",
+                "scripts/find_env.bat",
                 "release_manifest.json",
                 "run.bat",
                 "update.bat",

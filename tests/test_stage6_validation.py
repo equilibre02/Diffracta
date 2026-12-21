@@ -1,4 +1,4 @@
-"""Финальная научная валидация Этапа 6 (RietveldPilot).
+"""Финальная научная валидация Этапа 6 (Diffracta).
 
 Проверяет:
 1. Стресс-тест всех экспериментальных образцов ДРОН-8Т из data/samples/
@@ -20,8 +20,11 @@ import os
 import re
 import shutil
 import sys
+import tempfile
 from pathlib import Path
 from typing import Optional
+
+import pytest
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
@@ -35,7 +38,7 @@ if os.name == "nt":
             os.environ["PATH"] = str(_lib_bin) + os.pathsep + _cur_path
 
 from core.diagnostics import DiagnosticSeverity, analyze_refinement
-from core.dron_parser import DEFAULT_INSTRUMENTS_DIR, DEFAULT_SAMPLES_DIR, DEFAULT_WORKSPACE_DIR
+from core.dron_parser import DEFAULT_INSTRUMENTS_DIR, DEFAULT_SAMPLES_DIR
 from core.exporter import format_val_esd
 from core.gsas_engine import RefinementResult, RietveldSession, load_gsasii_scriptable
 
@@ -54,7 +57,7 @@ def _print_table(headers: list[str], rows: list[list[str]]) -> None:
     print(sep)
 
 
-def _check_all_samples_stress() -> tuple[RietveldSession, RefinementResult]:
+def _check_all_samples_stress(work_dir: Path) -> tuple[RietveldSession, RefinementResult]:
     print("\n[1] Стресс-тест всех .txt образцов из data/samples/ (Фон+Scale -> Ячейка+Zero -> Size):")
     txt_files = sorted(DEFAULT_SAMPLES_DIR.glob("*.txt"))
     assert len(txt_files) >= 3, f"Ожидалось >= 3 файлов .txt в {DEFAULT_SAMPLES_DIR}, найдено {len(txt_files)}"
@@ -69,7 +72,7 @@ def _check_all_samples_stress() -> tuple[RietveldSession, RefinementResult]:
 
     for txt_path in txt_files:
         safe_stem = re.sub(r"[^A-Za-z0-9_]+", "_", txt_path.stem).strip("_")
-        sess = RietveldSession(f"stage6_val_{safe_stem}", workspace_root=DEFAULT_WORKSPACE_DIR)
+        sess = RietveldSession(f"stage6_val_{safe_stem}", workspace_root=work_dir)
         sess.load_data(txt_path, irf_path=irf_path, max_cycles=15)
         sess.add_phase(cif_path, name="ZIF-8")
 
@@ -142,9 +145,9 @@ def _check_all_samples_stress() -> tuple[RietveldSession, RefinementResult]:
     return zif8_31_pair
 
 
-def _check_bare_gsas_equivalence(sess: RietveldSession, wrapped_res: RefinementResult) -> None:
+def _check_bare_gsas_equivalence(work_dir: Path, sess: RietveldSession, wrapped_res: RefinementResult) -> None:
     print("\n[2] Тест математической эквивалентности .gpx в «голом» GSASIIscriptable:")
-    equiv_dir = DEFAULT_WORKSPACE_DIR / "stage6_equiv"
+    equiv_dir = work_dir / "stage6_equiv"
     equiv_dir.mkdir(parents=True, exist_ok=True)
     copy_gpx = equiv_dir / "direct_check.gpx"
     shutil.copy2(sess.gpx_path, copy_gpx)
@@ -172,7 +175,7 @@ def _check_bare_gsas_equivalence(sess: RietveldSession, wrapped_res: RefinementR
     print("  OK | Полная математическая эквивалентность .gpx подтверждена.")
 
 
-def _check_gsas_pbso4_reference() -> None:
+def _check_gsas_pbso4_reference(work_dir: Path) -> None:
     print("\n[3] Проверка контрольного эталона GSAS-II (PbSO4):")
     testinp_dir = Path(sys.prefix) / "GSAS-II" / "tests" / "testinp"
     raw_file = testinp_dir / "PBSO4.XRA"
@@ -180,10 +183,9 @@ def _check_gsas_pbso4_reference() -> None:
     cif_file = testinp_dir / "PbSO4-Wyckoff.cif"
 
     if not (raw_file.exists() and prm_file.exists() and cif_file.exists()):
-        print(f"  INFO | Эталонные файлы GSAS-II не найдены в {testinp_dir}; проверка пропущена.")
-        return
+        pytest.skip(f"Эталонные файлы GSAS-II (PbSO4) не найдены в {testinp_dir}")
 
-    ref_dir = DEFAULT_WORKSPACE_DIR / "stage6_pbso4_ref"
+    ref_dir = work_dir / "stage6_pbso4_ref"
     ref_dir.mkdir(parents=True, exist_ok=True)
     ref_gpx = ref_dir / "pbso4_ref.gpx"
 
@@ -229,22 +231,30 @@ def _check_gsas_pbso4_reference() -> None:
     assert math.isfinite(rwp) and rwp < 16.0, f"Неожиданный Rwp для эталона PbSO4: {rwp}"
 
 
-def test_stage6_validation() -> None:
+def test_stage6_validation(tmp_path: Path) -> None:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
 
     print("=" * 88)
-    print("RIETVELDPILOT — ФИНАЛЬНАЯ НАУЧНАЯ ВАЛИДАЦИЯ ЭТАПА 6")
+    print("DIFFRACTA — ФИНАЛЬНАЯ НАУЧНАЯ ВАЛИДАЦИЯ ЭТАПА 6")
     print("=" * 88)
 
-    sess_31, res_31 = _check_all_samples_stress()
-    _check_bare_gsas_equivalence(sess_31, res_31)
-    _check_gsas_pbso4_reference()
+    sess_31, res_31 = _check_all_samples_stress(tmp_path)
+    _check_bare_gsas_equivalence(tmp_path, sess_31, res_31)
 
     print("\n" + "=" * 88)
     print("ВСЕ ПРОВЕРКИ ЭТАПА 6 ПРОЙДЕНЫ УСПЕШНО (0 ОШИБОК)")
     print("=" * 88)
 
 
+def test_stage6_pbso4_reference(tmp_path: Path) -> None:
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
+    _check_gsas_pbso4_reference(tmp_path)
+
+
 if __name__ == "__main__":
-    test_stage6_validation()
+    with tempfile.TemporaryDirectory(prefix="diffracta_stage6_") as _tmp:
+        _tmp_path = Path(_tmp)
+        test_stage6_validation(_tmp_path)
+        test_stage6_pbso4_reference(_tmp_path)

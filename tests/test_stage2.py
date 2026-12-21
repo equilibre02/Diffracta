@@ -1,4 +1,4 @@
-"""Автотест верификации Этапа 2 (RietveldPilot — core/gsas_engine.py).
+"""Автотест верификации Этапа 2 (Diffracta — core/gsas_engine.py).
 
 Проверяет на реальных данных (ZIF-8 3.1.txt, zif-8.cif, Al2O3_250mkm.irf):
 1. Прогон Le Bail (Фон + Ячейка + Zero, а также + Size) -> a ± esd, Rwp, GOF.
@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import math
 import sys
+import tempfile
 from pathlib import Path
 
 import numpy as np
@@ -26,7 +27,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from core.dron_parser import DEFAULT_INSTRUMENTS_DIR, DEFAULT_SAMPLES_DIR, DEFAULT_WORKSPACE_DIR
+from core.dron_parser import DEFAULT_INSTRUMENTS_DIR, DEFAULT_SAMPLES_DIR
 from core.gsas_engine import EIGHT_PI_SQ, RefinementResult, RietveldEngine
 
 # Минимальный валидный CIF кристаллического кремния (Fd-3m, a = 5.431 A) для проверки 2-фазного QPA
@@ -88,7 +89,7 @@ def _print_step_summary(res: RefinementResult, phase_name: str = "ZIF-8") -> Non
         print("  Корреляции (|r|>0.85): нет")
 
 
-def test_stage2() -> None:
+def test_stage2(tmp_path: Path) -> None:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
 
@@ -101,14 +102,14 @@ def test_stage2() -> None:
     assert irf_path.exists(), f"Не найден {irf_path}"
 
     print("=" * 84)
-    print("RIETVELDPILOT — ВЕРИФИКАЦИЯ ЭТАПА 2 (core/gsas_engine.py)")
+    print("DIFFRACTA — ВЕРИФИКАЦИЯ ЭТАПА 2 (core/gsas_engine.py)")
     print("=" * 84)
 
     # =========================================================================
     # 1. ПРОГОН LE BAIL (Фон + Ячейка + Zero, а также уточнение профиля Size)
     # =========================================================================
     print("\n[1] Прогон LE BAIL на реальных данных ZIF-8 3.1.txt:")
-    lb_engine = RietveldEngine("stage2_lebail", workspace_root=DEFAULT_WORKSPACE_DIR)
+    lb_engine = RietveldEngine("stage2_lebail", workspace_root=tmp_path)
     lb_engine.load_data(data_txt, irf_path=irf_path, max_cycles=15)
     lb_phase = lb_engine.add_phase(cif_path, name="ZIF-8")
     assert lb_phase == "ZIF-8"
@@ -138,7 +139,7 @@ def test_stage2() -> None:
     # 2. ПОШАГОВЫЙ РИТВЕЛЬД (Шаг 1 -> Шаг 2 -> Шаг 3)
     # =========================================================================
     print("\n[2] Пошаговое уточнение РИТВЕЛЬДА на реальных данных ZIF-8 3.1.txt:")
-    rt_engine = RietveldEngine("stage2_rietveld", workspace_root=DEFAULT_WORKSPACE_DIR)
+    rt_engine = RietveldEngine("stage2_rietveld", workspace_root=tmp_path)
     rt_engine.load_data(data_txt, irf_path=irf_path, max_cycles=15)
     rt_engine.add_phase(cif_path, name="ZIF-8")
 
@@ -252,7 +253,7 @@ def test_stage2() -> None:
     # 5. ПРОВЕРКА МНОГОФАЗНОСТИ (2 фазы: Scale vs HAP Scale без вырождения!)
     # =========================================================================
     print("\n[5] Проверка многофазности (2 фазы: ZIF-8 + Si, QPA без вырождения матрицы):")
-    mp_engine = RietveldEngine("stage2_multiphase", workspace_root=DEFAULT_WORKSPACE_DIR)
+    mp_engine = RietveldEngine("stage2_multiphase", workspace_root=tmp_path)
     mp_engine.load_data(data_txt, irf_path=irf_path, max_cycles=10)
 
     si_cif_path = mp_engine.session_dir / "Si_ref.cif"
@@ -306,4 +307,5 @@ def test_stage2() -> None:
 
 
 if __name__ == "__main__":
-    test_stage2()
+    with tempfile.TemporaryDirectory(prefix="diffracta_stage2_") as _tmp:
+        test_stage2(Path(_tmp))

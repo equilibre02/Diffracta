@@ -1,5 +1,5 @@
 @echo off
-setlocal EnableExtensions EnableDelayedExpansion
+setlocal EnableExtensions
 chcp 65001 >nul
 
 set "APP_DIR=%~dp0"
@@ -8,38 +8,11 @@ cd /d "%APP_DIR%"
 set "CHECK_ONLY=0"
 if /I "%~1"=="--check-only" set "CHECK_ONLY=1"
 
-REM 1. Проверка уже установленной портативной среды .\env\
-if exist "%APP_DIR%env\python.exe" (
-    echo [Diffracta] Найдена готовая локальная портативная среда: "%APP_DIR%env"
-    echo [Diffracta] Установка не требуется — запускайте run.bat.
-    if "%CHECK_ONLY%"=="0" pause
-    exit /b 0
-)
+REM 1. Проверка уже установленной портативной или conda-среды (без распаковки)
+call "%APP_DIR%scripts\find_env.bat" "%APP_DIR%" --no-unpack
+if not errorlevel 1 goto :already_installed
 
-REM 2. Проверка уже установленной conda-среды rietveld_app
-for %%R in (
-    "%USERPROFILE%\miniforge3"
-    "%USERPROFILE%\miniconda3"
-    "%USERPROFILE%\anaconda3"
-    "%LOCALAPPDATA%\miniforge3"
-    "%LOCALAPPDATA%\miniconda3"
-    "%LOCALAPPDATA%\anaconda3"
-    "C:\miniforge3"
-    "C:\miniconda3"
-    "C:\anaconda3"
-    "C:\ProgramData\miniforge3"
-    "C:\ProgramData\miniconda3"
-    "C:\ProgramData\anaconda3"
-) do (
-    if exist "%%~R\envs\rietveld_app\python.exe" (
-        echo [Diffracta] Найдена готовая conda-среда rietveld_app: "%%~R\envs\rietveld_app"
-        echo [Diffracta] Установка не требуется — запускайте run.bat.
-        if "%CHECK_ONLY%"=="0" pause
-        exit /b 0
-    )
-)
-
-REM 3. Поиск mamba / conda в стандартных путях Windows и PATH
+REM 2. Поиск mamba / conda в стандартных путях Windows и PATH
 set "PKG_MGR="
 set "PKG_KIND="
 
@@ -138,7 +111,7 @@ echo ===========================================================================
 echo.
 echo Выберите один из двух способов установки:
 echo   1. Без установки Python ^(рекомендуется для лаборатории^):
-echo      Скачайте готовый архив Diffracta-v1.0.0-Windows-Portable.zip
+echo      Скачайте готовый архив Diffracta-Windows-Portable.zip
 echo      в разделе GitHub Releases, распакуйте в папку без кириллицы
 echo      ^(например, D:\Diffracta\^) и запустите run.bat.
 echo   2. Из исходников:
@@ -147,3 +120,10 @@ echo      затем повторно запустите install.bat.
 echo.
 if "%CHECK_ONLY%"=="0" pause
 exit /b 1
+
+:already_installed
+echo [Diffracta] Найдена готовая среда: %ENV_MODE%
+echo [Diffracta] Путь: "%ENV_DIR%"
+echo [Diffracta] Установка не требуется — запускайте run.bat.
+if "%CHECK_ONLY%"=="0" pause
+exit /b 0

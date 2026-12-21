@@ -1,4 +1,4 @@
-"""Автотест верификации Этапа 5 (RietveldPilot — Streamlit UI + Plotly + FullProf-параметры).
+"""Автотест верификации Этапа 5 (Diffracta — Streamlit UI + Plotly + FullProf-параметры).
 
 Проверяет:
 1. Корректность .streamlit/config.toml (тёмная тема shadcn по умолчанию).
@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import os
 import sys
+import tempfile
 import tomllib
 from pathlib import Path
 
@@ -36,7 +37,7 @@ if os.name == "nt":
 
 from streamlit.testing.v1 import AppTest
 
-from core.dron_parser import DEFAULT_INSTRUMENTS_DIR, DEFAULT_SAMPLES_DIR, DEFAULT_WORKSPACE_DIR
+from core.dron_parser import DEFAULT_INSTRUMENTS_DIR, DEFAULT_SAMPLES_DIR
 from core.gsas_engine import RietveldSession
 from ui.components import render_atoms_editor, render_diagnostics_panel, render_kpi_row, render_param_help
 from ui.plots import build_diffraction_figure, build_raw_diffraction_figure
@@ -89,9 +90,9 @@ def _check_theme_and_modules() -> None:
     print("  OK | Стили Diffracta Dark / Light, SVG-логотип и статус-точки проверены.")
 
 
-def _check_plotly_builders() -> None:
+def _check_plotly_builders(work_dir: Path) -> None:
     print("\n[2] Проверка адаптивных Plotly-графиков (прозрачный фон + тонкая гориз. сетка + Excluded Regions):")
-    sess = RietveldSession("stage5_plotly_check", workspace_root=DEFAULT_WORKSPACE_DIR)
+    sess = RietveldSession("stage5_plotly_check", workspace_root=work_dir)
     data = sess.load_data(
         DEFAULT_SAMPLES_DIR / "ZIF-8 3.1.txt",
         irf_path=DEFAULT_INSTRUMENTS_DIR / "Al2O3_250mkm.irf",
@@ -143,9 +144,9 @@ def _check_plotly_builders() -> None:
     print("  OK | Графики Plotly (dark & light, прозрачный фон, тонкая гориз. сетка, linear/sqrt/log) проверены.")
 
 
-def _check_bugfixes_and_fullprof_engine() -> None:
+def _check_bugfixes_and_fullprof_engine(work_dir: Path) -> None:
     print("\n[3] Проверка исправления KeyError: 'Controls' и новых FullProf-параметров в движке:")
-    sess = RietveldSession("stage5_fullprof_check", workspace_root=DEFAULT_WORKSPACE_DIR)
+    sess = RietveldSession("stage5_fullprof_check", workspace_root=work_dir)
     sess.load_data(
         DEFAULT_SAMPLES_DIR / "ZIF-8 3.1.txt",
         irf_path=DEFAULT_INSTRUMENTS_DIR / "Al2O3_250mkm.irf",
@@ -210,7 +211,7 @@ def _check_bugfixes_and_fullprof_engine() -> None:
     print("  OK | Excluded Regions, Transparency, U/V/W/X/Y, Damping и групповое U_iso работают на GSAS-II.")
 
 
-def _check_streamlit_apptest_flow() -> None:
+def _check_streamlit_apptest_flow(work_dir: Path) -> None:
     print("\n[4] Сквозной smoke-тест интерфейса и регресс-тесты через AppTest:")
     at = AppTest.from_file(str(PROJECT_ROOT / "app.py"), default_timeout=90)
     at.run()
@@ -240,7 +241,7 @@ def _check_streamlit_apptest_flow() -> None:
     # Программно загружаем тестовую фикстуру ZIF-8 3.1 в сессию AppTest
     demo_sess = RietveldSession(
         session_name=at.session_state["rp_session_name"],
-        workspace_root=DEFAULT_WORKSPACE_DIR,
+        workspace_root=work_dir,
     )
     demo_sess.load_data(
         data_path=DEFAULT_SAMPLES_DIR / "ZIF-8 3.1.txt",
@@ -365,18 +366,18 @@ def _check_streamlit_apptest_flow() -> None:
     print("  OK | Откат шага (Undo) в UI полностью восстановил исходное состояние с сохранением фаз.")
 
 
-def test_stage5() -> None:
+def test_stage5(tmp_path: Path) -> None:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
 
     print("=" * 84)
-    print("RIETVELDPILOT — ВЕРИФИКАЦИЯ ЭТАПА 5 (UI + Тёмная тема + Регресс-тесты + FullProf)")
+    print("DIFFRACTA — ВЕРИФИКАЦИЯ ЭТАПА 5 (UI + Тёмная тема + Регресс-тесты + FullProf)")
     print("=" * 84)
 
     _check_theme_and_modules()
-    _check_plotly_builders()
-    _check_bugfixes_and_fullprof_engine()
-    _check_streamlit_apptest_flow()
+    _check_plotly_builders(tmp_path)
+    _check_bugfixes_and_fullprof_engine(tmp_path)
+    _check_streamlit_apptest_flow(tmp_path)
 
     print("\n" + "=" * 84)
     print("ВСЕ ПРОВЕРКИ ЭТАПА 5 ПРОЙДЕНЫ УСПЕШНО (0 ОШИБОК)")
@@ -384,4 +385,5 @@ def test_stage5() -> None:
 
 
 if __name__ == "__main__":
-    test_stage5()
+    with tempfile.TemporaryDirectory(prefix="diffracta_stage5_") as _tmp:
+        test_stage5(Path(_tmp))

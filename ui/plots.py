@@ -127,7 +127,7 @@ def _add_bragg_ticks_traces(
             ry = [y_level] * len(refls)
             rcustom = [[ph_name, r.h, r.k, r.l, r.d_spacing] for r in refls]
             fig.add_trace(
-                go.Scattergl(
+                go.Scatter(
                     x=rx,
                     y=ry,
                     customdata=rcustom,
@@ -170,7 +170,7 @@ def _add_unindexed_peaks_trace(
     marker_color = "#F59E0B" if theme_key == "dark" else "#D97706"
     edge_color = "#18181B" if theme_key == "dark" else "#FFFFFF"
 
-    trace = go.Scattergl(
+    trace = go.Scatter(
         x=px,
         y=py,
         customdata=pcustom,

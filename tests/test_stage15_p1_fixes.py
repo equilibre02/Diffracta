@@ -31,6 +31,7 @@ import io
 import json
 import math
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -999,7 +1000,7 @@ def test_p1_21_updater_self_check_rollback_cli_mutex_semver_and_bg_race(tmp_path
 # P1-22: environment.yml (pyarrow<23), self-check (pyarrow+GSAS-II), экран EngineError, coupled U_iso finite
 # ---------------------------------------------------------------------------
 def test_p1_22_stack_self_check_app_guard_and_coupled_uiso_finite(tmp_path: Path) -> None:
-    assert APP_VERSION == "1.0.0"
+    assert re.fullmatch(r"\d+\.\d+\.\d+", APP_VERSION)
     assert ENV_SCHEMA_VERSION == 1
 
     env_yml = (PROJECT_ROOT / "environment.yml").read_text(encoding="utf-8")

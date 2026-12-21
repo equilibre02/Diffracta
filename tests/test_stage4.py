@@ -1,4 +1,4 @@
-"""Автотест верификации Этапа 4 (RietveldPilot — core/exporter.py).
+"""Автотест верификации Этапа 4 (Diffracta — core/exporter.py).
 
 Проверяет:
 1. Кристаллографическое форматирование `format_val_esd()` по правилу IUCr (Rule of 19)
@@ -20,6 +20,7 @@ import io
 import math
 import shutil
 import sys
+import tempfile
 import zipfile
 from pathlib import Path
 
@@ -29,7 +30,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from core.dron_parser import DEFAULT_INSTRUMENTS_DIR, DEFAULT_SAMPLES_DIR, DEFAULT_WORKSPACE_DIR
+from core.dron_parser import DEFAULT_INSTRUMENTS_DIR, DEFAULT_SAMPLES_DIR
 from core.exporter import (
     build_summary_rows,
     export_article_bundle,
@@ -71,9 +72,9 @@ def _check_format_val_esd_iucr() -> None:
     print("  OK | Фиксированные параметры и краевые случаи без научной нотации проверены.")
 
 
-def _check_real_zif8_export() -> None:
-    print("\n[2] Реальный фит ZIF-8 3.1.txt и публикационный экспорт в workspace/stage4_test/:")
-    out_dir = DEFAULT_WORKSPACE_DIR / "stage4_test"
+def _check_real_zif8_export(work_dir: Path) -> None:
+    print("\n[2] Реальный фит ZIF-8 3.1.txt и публикационный экспорт в tmp_path/stage4_test/:")
+    out_dir = work_dir / "stage4_test"
     if out_dir.exists():
         shutil.rmtree(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -82,7 +83,7 @@ def _check_real_zif8_export() -> None:
     cif_path = DEFAULT_SAMPLES_DIR / "zif-8.cif"
     irf_path = DEFAULT_INSTRUMENTS_DIR / "Al2O3_250mkm.irf"
 
-    sess = RietveldSession("stage4_zif8_session", workspace_root=DEFAULT_WORKSPACE_DIR)
+    sess = RietveldSession("stage4_zif8_session", workspace_root=work_dir)
     sess.load_data(data_txt, irf_path=irf_path, max_cycles=15)
     sess.add_phase(cif_path, name="ZIF-8")
 
@@ -187,16 +188,16 @@ def _check_real_zif8_export() -> None:
     print(f"  OK | ZIP-пакет {zip_path.name} ({len(zip_bytes)} Б) содержит: {sorted(expected_members)}")
 
 
-def test_stage4() -> None:
+def test_stage4(tmp_path: Path) -> None:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
 
     print("=" * 84)
-    print("RIETVELDPILOT — ВЕРИФИКАЦИЯ ЭТАПА 4 (core/exporter.py)")
+    print("DIFFRACTA — ВЕРИФИКАЦИЯ ЭТАПА 4 (core/exporter.py)")
     print("=" * 84)
 
     _check_format_val_esd_iucr()
-    _check_real_zif8_export()
+    _check_real_zif8_export(tmp_path)
 
     print("\n" + "=" * 84)
     print("ВСЕ ПРОВЕРКИ ЭТАПА 4 ПРОЙДЕНЫ УСПЕШНО (0 ОШИБОК)")
@@ -204,4 +205,5 @@ def test_stage4() -> None:
 
 
 if __name__ == "__main__":
-    test_stage4()
+    with tempfile.TemporaryDirectory(prefix="diffracta_stage4_") as _tmp:
+        test_stage4(Path(_tmp))

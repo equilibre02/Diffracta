@@ -21,8 +21,10 @@ from __future__ import annotations
 import io
 import math
 import os
+import re
 import shutil
 import sys
+import tempfile
 import zipfile
 from pathlib import Path
 
@@ -45,7 +47,6 @@ import core.exporter as exporter_mod
 from core.dron_parser import (
     DEFAULT_INSTRUMENTS_DIR,
     DEFAULT_SAMPLES_DIR,
-    DEFAULT_WORKSPACE_DIR,
     TEST_FIXTURES_SAMPLES_DIR,
     create_default_instprm,
     parse_dron_txt,
@@ -60,7 +61,7 @@ from core.version import APP_NAME, APP_TAGLINE, APP_VERSION, ENV_SCHEMA_VERSION,
 def _check_version_and_fixtures() -> None:
     print("\n[1] Проверка core/version.py и переноса фикстур в tests/fixtures/samples/:")
     assert APP_NAME == "Diffracta", f"Ожидалось APP_NAME='Diffracta', получено {APP_NAME!r}"
-    assert APP_VERSION == "1.0.0", f"Ожидалось APP_VERSION='1.0.0', получено {APP_VERSION!r}"
+    assert re.fullmatch(r"\d+\.\d+\.\d+", APP_VERSION), f"Ожидался SemVer X.Y.Z, получено {APP_VERSION!r}"
     assert ENV_SCHEMA_VERSION == 1
     assert isinstance(APP_TAGLINE, str) and len(APP_TAGLINE) > 10
     assert isinstance(GITHUB_REPO, str)
@@ -286,8 +287,8 @@ def _check_dron_descending_and_weak_peak(work_dir: Path) -> None:
     )
 
 
-def _check_ui_rebrand_clean_start_and_geometry() -> None:
-    print("\n[7] Проверка чистого старта UI, бренда Diffracta v1.0.0 и селектора геометрии в AppTest:")
+def _check_ui_rebrand_clean_start_and_geometry(work_dir: Path) -> None:
+    print(f"\n[7] Проверка чистого старта UI, бренда Diffracta v{APP_VERSION} и селектора геометрии в AppTest:")
     at = AppTest.from_file(str(PROJECT_ROOT / "app.py"), default_timeout=90)
     at.run()
     assert not at.exception, f"Ошибка старта app.py: {at.exception}"
@@ -306,7 +307,7 @@ def _check_ui_rebrand_clean_start_and_geometry() -> None:
     # 3. На Шаге 2 нет выбора .cif из data/samples/ и работает селектор геометрии
     demo_sess = RietveldSession(
         session_name="stage10_ui_geom",
-        workspace_root=DEFAULT_WORKSPACE_DIR,
+        workspace_root=work_dir,
     )
     demo_sess.load_data(
         data_path=DEFAULT_SAMPLES_DIR / "ZIF-8 3.1.txt",
@@ -344,7 +345,7 @@ def _check_ui_rebrand_clean_start_and_geometry() -> None:
     print("  OK | UI чист от демо/ZIF-8, бренд Diffracta v1.0.0 виден, селектор 3 геометрий работает.")
 
 
-def test_stage10_audit_and_rebrand() -> None:
+def test_stage10_audit_and_rebrand(tmp_path: Path) -> None:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
 
@@ -352,9 +353,7 @@ def test_stage10_audit_and_rebrand() -> None:
     print(f"{APP_NAME.upper()} v{APP_VERSION} — ВЕРИФИКАЦИЯ ЭТАПА 10 (Аудит, ребрендинг, фикстуры, геометрия)")
     print("=" * 90)
 
-    work_dir = DEFAULT_WORKSPACE_DIR / "stage10_audit_test"
-    if work_dir.exists():
-        shutil.rmtree(work_dir, ignore_errors=True)
+    work_dir = tmp_path / "stage10_audit_test"
     work_dir.mkdir(parents=True, exist_ok=True)
 
     _check_version_and_fixtures()
@@ -363,7 +362,7 @@ def test_stage10_audit_and_rebrand() -> None:
     _check_preview_reflections_math_asin_fallback(work_dir)
     _check_single_pass_export_and_geometry(work_dir)
     _check_dron_descending_and_weak_peak(work_dir)
-    _check_ui_rebrand_clean_start_and_geometry()
+    _check_ui_rebrand_clean_start_and_geometry(work_dir)
 
     print("\n" + "=" * 90)
     print("ВСЕ ПРОВЕРКИ ЭТАПА 10 ПРОЙДЕНЫ УСПЕШНО (0 ОШИБОК)")
@@ -371,4 +370,5 @@ def test_stage10_audit_and_rebrand() -> None:
 
 
 if __name__ == "__main__":
-    test_stage10_audit_and_rebrand()
+    with tempfile.TemporaryDirectory(prefix="diffracta_stage10_") as _tmp:
+        test_stage10_audit_and_rebrand(Path(_tmp))

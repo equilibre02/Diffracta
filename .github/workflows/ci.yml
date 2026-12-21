@@ -1,0 +1,42 @@
+name: Diffracta CI (Pure-Python Unit Suite)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  unit-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install pure-Python dependencies (no GSAS-II)
+        run: |
+          python -m pip install --upgrade pip
+          pip install "numpy<2" scipy pandas matplotlib plotly streamlit pytest
+
+      - name: Syntax check (compileall)
+        run: python -m compileall -q app.py core ui scripts
+
+      - name: Verify Windows CRLF and no BOM on .bat files
+        run: |
+          python -c '
+          from pathlib import Path
+          for rel in ("run.bat", "update.bat", "install.bat", "scripts/find_env.bat"):
+              raw = Path(rel).read_bytes()
+              assert not raw.startswith(b"\xef\xbb\xbf"), f"UTF-8 BOM in {rel}"
+              assert b"\r\n" in raw, f"Missing CRLF in {rel}"
+              assert b"\n" not in raw.replace(b"\r\n", b""), f"Bare LF in {rel}"
+          print("All .bat files verified: strict CRLF, no BOM.")
+          '
+
+      - name: Run pure-Python unit tests
+        run: pytest tests/unit -v

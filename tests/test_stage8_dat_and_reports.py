@@ -1,4 +1,4 @@
-"""Автотест верификации Этапа 8 (RietveldPilot — .dat диалекты, выбор излучения, сводные отчеты).
+"""Автотест верификации Этапа 8 (Diffracta — .dat диалекты, выбор излучения, сводные отчеты).
 
 Проверяет:
 1. Все 4 диалекта .dat (2-кол., 3-кол. dat_xye, FullProf INS=0 1-кол./10-кол./I-esd,
@@ -22,6 +22,7 @@ import math
 import os
 import shutil
 import sys
+import tempfile
 import zipfile
 from pathlib import Path
 
@@ -44,7 +45,6 @@ from core.diagnostics import analyze_refinement
 from core.dron_parser import (
     DEFAULT_INSTRUMENTS_DIR,
     DEFAULT_SAMPLES_DIR,
-    DEFAULT_WORKSPACE_DIR,
     RADIATION_PRESET_LABELS,
     RADIATION_PRESETS,
     RadiationMetadata,
@@ -424,7 +424,7 @@ def _check_extended_reports_and_bundle(work_dir: Path, sess: RietveldSession, re
     )
 
 
-def _check_ui_apptest_dat_and_reports() -> None:
+def _check_ui_apptest_dat_and_reports(work_dir: Path) -> None:
     print("\n[5] Сквозной UI-тест (AppTest): .dat загрузчик, пресеты излучения и кнопки отчетов:")
     at = AppTest.from_file(str(PROJECT_ROOT / "app.py"), default_timeout=90)
     at.run()
@@ -450,7 +450,7 @@ def _check_ui_apptest_dat_and_reports() -> None:
     assert not any(b.key == "btn_load_demo" for b in at.sidebar.button)
     demo_sess = RietveldSession(
         session_name=at.session_state["rp_session_name"],
-        workspace_root=DEFAULT_WORKSPACE_DIR,
+        workspace_root=work_dir,
     )
     demo_sess.load_data(
         data_path=DEFAULT_SAMPLES_DIR / "ZIF-8 3.1.txt",
@@ -475,10 +475,18 @@ def _check_ui_apptest_dat_and_reports() -> None:
     btn_run.click().run()
     assert not at.exception and at.session_state["rp_result"] is not None
 
-    # Панель быстрого скачивания во вкладке «Результаты и фазы»
+    # Панель быстрого скачивания во вкладке «Результаты и фазы» (HTML-отчёт генерируется лениво по клику, P2-01)
     all_dl_keys = {d.key for d in at.download_button if d.key}
-    for qkey in ("dl_quick_summary_csv", "dl_quick_report_html", "dl_quick_fit_curves_csv"):
+    for qkey in ("dl_quick_summary_csv", "dl_quick_fit_curves_csv"):
         assert qkey in all_dl_keys, f"Отсутствует кнопка быстрой выгрузки {qkey}: {all_dl_keys}"
+    assert "dl_quick_report_html" not in all_dl_keys, "HTML-отчёт не должен рендериться eager до клика!"
+    btn_gen_html = next(b for b in at.button if b.key == "btn_gen_quick_report_html")
+    btn_gen_html.click().run()
+    assert not at.exception
+    all_dl_keys_after = {d.key for d in at.download_button if d.key}
+    assert "dl_quick_report_html" in all_dl_keys_after, (
+        f"После нажатия btn_gen_quick_report_html не появилась dl_quick_report_html: {all_dl_keys_after}"
+    )
 
     # Переходим на Шаг 5 и подготавливаем полный пакет экспорта
     step_radio = next(r for r in at.sidebar.radio if r.key == "wizard_step")
@@ -502,24 +510,22 @@ def _check_ui_apptest_dat_and_reports() -> None:
     print("  OK | В AppTest подтверждены .dat в загрузчике, выбор λ и выгрузка HTML/MD/CSV отчетов.")
 
 
-def test_stage8_dat_and_reports() -> None:
+def test_stage8_dat_and_reports(tmp_path: Path) -> None:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
 
     print("=" * 90)
-    print("RIETVELDPILOT — ВЕРИФИКАЦИЯ ЭТАПА 8 (Форматы .dat, выбор излучения, сводные отчеты)")
+    print("DIFFRACTA — ВЕРИФИКАЦИЯ ЭТАПА 8 (Форматы .dat, выбор излучения, сводные отчеты)")
     print("=" * 90)
 
-    work_dir = DEFAULT_WORKSPACE_DIR / "stage8_dat_test"
-    if work_dir.exists():
-        shutil.rmtree(work_dir, ignore_errors=True)
+    work_dir = tmp_path / "stage8_dat_test"
     work_dir.mkdir(parents=True, exist_ok=True)
 
     _check_dat_dialects_and_edge_cases(work_dir)
     sess_txt, res_txt = _check_dat_real_gsas_equivalence(work_dir)
     _check_radiation_override_on_dat(work_dir)
     _check_extended_reports_and_bundle(work_dir, sess_txt, res_txt)
-    _check_ui_apptest_dat_and_reports()
+    _check_ui_apptest_dat_and_reports(work_dir)
 
     print("\n" + "=" * 90)
     print("ВСЕ ПРОВЕРКИ ЭТАПА 8 ПРОЙДЕНЫ УСПЕШНО (0 ОШИБОК)")
@@ -527,4 +533,5 @@ def test_stage8_dat_and_reports() -> None:
 
 
 if __name__ == "__main__":
-    test_stage8_dat_and_reports()
+    with tempfile.TemporaryDirectory(prefix="diffracta_stage8_") as _tmp:
+        test_stage8_dat_and_reports(Path(_tmp))

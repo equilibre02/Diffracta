@@ -1,4 +1,4 @@
-"""Автотест верификации Этапа 1 (RietveldPilot).
+"""Автотест верификации Этапа 1 (Diffracta).
 
 Проверяет:
 1. Поиск реальных файлов .txt в data/samples/ и .irf в data/instruments/.
@@ -17,6 +17,7 @@ from __future__ import annotations
 import math
 import os
 import sys
+import tempfile
 from pathlib import Path
 
 # Обеспечиваем импорт модулей проекта при прямом запуске `python tests/test_stage1.py`
@@ -28,7 +29,6 @@ from core.dron_parser import (
     DEFAULT_INSTRUMENTS_DIR,
     DEFAULT_MIN_SHL,
     DEFAULT_SAMPLES_DIR,
-    DEFAULT_WORKSPACE_DIR,
     GAUSS_FP_TO_GSAS,
     LORENTZ_FP_TO_GSAS,
     convert_cthm_to_gsas_polariz,
@@ -68,13 +68,13 @@ def import_gsasii_scriptable():
     return G2sc
 
 
-def test_stage1() -> None:
+def test_stage1(tmp_path: Path) -> None:
     # Настраиваем UTF-8 вывод в Windows-консоли
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
 
     print("=" * 80)
-    print("RIETVELDPILOT — ВЕРИФИКАЦИЯ ЭТАПА 1")
+    print("DIFFRACTA — ВЕРИФИКАЦИЯ ЭТАПА 1")
     print("=" * 80)
 
     # 1. Поиск реальных файлов в data/samples/ и data/instruments/
@@ -93,7 +93,7 @@ def test_stage1() -> None:
     print(f"    Всего .txt в data/samples/: {len(txt_files)} ({', '.join(p.name for p in txt_files)})")
     print(f"    Приборный файл (.irf):   {primary_irf.relative_to(PROJECT_ROOT)}")
 
-    stage1_workspace = DEFAULT_WORKSPACE_DIR / "stage1_test"
+    stage1_workspace = tmp_path / "stage1_test"
     stage1_workspace.mkdir(parents=True, exist_ok=True)
 
     # 2. Парсинг всех реальных .txt (включая файлы с запятой и точкой)
@@ -176,7 +176,7 @@ def test_stage1() -> None:
     assert math.isclose(prm.ratio, primary_data.radiation.ratio, rel_tol=1e-12)
 
     print(f"    OK | Все формулы пересчета проверены с точностью < 1e-12.")
-    print(f"    OK | Файл .instprm сохранен: {conv.output_path.relative_to(PROJECT_ROOT)}")
+    print(f"    OK | Файл .instprm сохранен: {conv.output_path}")
 
     # 4. Создание реального проекта .gpx через GSASIIscriptable и загрузка гистограммы
     print("\n[4] Проверка загрузки в реальный проект GSAS-II (.gpx) через GSASIIscriptable:")
@@ -227,7 +227,7 @@ def test_stage1() -> None:
             f"Расхождение параметра {key} в GSAS-II: {gsas_val} != {expected_val}"
         )
 
-    print(f"    OK | Проект .gpx создан:    {gpx_path.relative_to(PROJECT_ROOT)}")
+    print(f"    OK | Проект .gpx создан:    {gpx_path}")
     print(f"    OK | Гистограмма в GSAS-II: {hist.name}")
     print(f"    OK | Число точек:           {len(tth_gsas)} (совпадает с исходным .txt)")
     print(f"    OK | Диапазон 2theta:       {float(tth_gsas[0]):.4f}° — {float(tth_gsas[-1]):.4f}°")
@@ -248,4 +248,5 @@ def test_stage1() -> None:
 
 
 if __name__ == "__main__":
-    test_stage1()
+    with tempfile.TemporaryDirectory(prefix="diffracta_stage1_") as _tmp:
+        test_stage1(Path(_tmp))

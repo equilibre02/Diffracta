@@ -480,6 +480,8 @@ def list_saved_sessions(workspace_root: Path = DEFAULT_WORKSPACE_DIR) -> list[st
 class RietveldSession:
     """Объектно-ориентированная обертка над GSASIIscriptable для пошагового уточнения PXRD."""
 
+    _IN_PROGRESS_BACKUP_NAME: str = "_in_progress_backup.gpx"
+
     def __init__(
         self,
         session_name: str = "default_session",
@@ -603,7 +605,14 @@ class RietveldSession:
         ]
         if self.history_dir.exists():
             extra = sorted(
-                (p for p in self.history_dir.glob("*.gpx") if p.stat().st_size > 0),
+                (
+                    p
+                    for p in self.history_dir.glob("step_*.gpx")
+                    if p.name != self._IN_PROGRESS_BACKUP_NAME
+                    and not p.name.startswith("pre_step_")
+                    and re.match(r"^step_\d+\.gpx$", p.name)
+                    and p.stat().st_size > 0
+                ),
                 key=lambda p: p.stat().st_mtime,
                 reverse=True,
             )
@@ -2183,6 +2192,9 @@ class RietveldSession:
                     rec.gpx_backup_path.unlink(missing_ok=True)
         self._history = kept
         self._step_counter = step_id + 1
+        (self.history_dir / self._IN_PROGRESS_BACKUP_NAME).unlink(missing_ok=True)
+        for stale_pre in self.history_dir.glob("pre_step_*.gpx"):
+            stale_pre.unlink(missing_ok=True)
         self._save_history_meta()
 
         return self.get_results(
@@ -2251,11 +2263,11 @@ class RietveldSession:
             # Строго соблюдаем политику Scale vs Phase Fraction перед каждым запуском
             self._enforce_scale_policy()
 
-            # Сохраняем защитный бэкап текущего .gpx и снимок истории непосредственно перед do_refinements()
+            # Сохраняем защитный бэкап текущего .gpx в единый временный файл (удаляется в finally)
             prev_history = list(self._history)
             prev_step_counter = int(self._step_counter)
             target_step_gpx = self.history_dir / f"step_{prev_step_counter:03d}.gpx"
-            pre_backup = self.history_dir / f"pre_step_{prev_step_counter:03d}.gpx"
+            pre_backup = self.history_dir / self._IN_PROGRESS_BACKUP_NAME
             self._safe_save_gpx()
             shutil.copy2(self.gpx_path, pre_backup)
 
@@ -2350,6 +2362,8 @@ class RietveldSession:
                     f"Сбой уточнения GSAS-II на шаге '{description}': {exc}",
                     gsas_log="\n".join(combined_log_parts),
                 ) from exc
+            finally:
+                pre_backup.unlink(missing_ok=True)
 
     @staticmethod
     def _check_gsas_log_for_failure(log_text: str) -> None:
@@ -2742,6 +2756,49 @@ class RietveldSession:
                 "Суммарная массовая доля из ComputeMassFracs() ≤ 0; расчёт QPA невозможен.",
             )
         return parsed, None
+
+    def get_ui_flags_snapshot(self) -> dict[str, Any]:
+        """Лёгкий срез текущих флагов и скаляров для UI-сайдбара без тяжёлого get_results().
+
+        Не извлекает кривые, рефлексы, атомы, QPA и ковариационную матрицу O(P^2).
+        """
+        self._require_project()
+        inst = self.hist.InstrumentParameters
+        sp = self.hist.SampleParameters
+
+        zero_entry = inst.get("Zero", [0.0, 0.0, False])
+        shl_entry = inst.get("SH/L", [0.002, 0.002, False])
+        disp_key = self._get_displacement_key()
+        disp_entry = sp.get(disp_key, [0.0, False])
+        transp_entry = sp.get("Transparency", [0.0, False])
+
+        phases_info: dict[str, dict[str, Any]] = {}
+        for p in self._hist_phases():
+            hap = p.data.get("Histograms", {}).get(self.hist.name, {})
+            size_entry = hap.get("Size", ["isotropic", [1.0, 1.0, 1.0], [False, False, False]])
+            ms_entry = hap.get("Mustrain", ["isotropic", [1000.0, 1000.0, 1.0], [False, False, False]])
+            pref_entry = hap.get("Pref.Ori.", ["MD", 1.0, False, [0, 0, 1]])
+            md_hkl_raw = pref_entry[3] if len(pref_entry) > 3 else [0, 0, 1]
+            phases_info[p.name] = {
+                "active": bool(hap.get("Use", True)),
+                "cell_refined": bool(p.data.get("General", {}).get("Cell", [False])[0]),
+                "size_value": float(size_entry[1][0]),
+                "size_refined": bool(size_entry[2][0]),
+                "mustrain_value": float(ms_entry[1][0]),
+                "mustrain_refined": bool(ms_entry[2][0]),
+                "march_dollase_value": float(pref_entry[1]),
+                "march_dollase_refined": bool(pref_entry[2]),
+                "march_dollase_hkl": (int(md_hkl_raw[0]), int(md_hkl_raw[1]), int(md_hkl_raw[2])),
+            }
+
+        return {
+            "zero": {"value": float(zero_entry[1]), "refined": bool(zero_entry[2])},
+            "sample_displacement_key": disp_key,
+            "sample_displacement": {"value": float(disp_entry[0]), "refined": bool(disp_entry[1])},
+            "transparency": {"value": float(transp_entry[0]), "refined": bool(transp_entry[1])},
+            "sh_l": {"value": float(shl_entry[1]), "refined": bool(shl_entry[2])},
+            "phases": phases_info,
+        }
 
     def get_results(
         self,

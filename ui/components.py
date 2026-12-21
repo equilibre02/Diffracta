@@ -727,6 +727,7 @@ def render_results_and_phases_tab(
             st.success("Корреляций с |r| > 0.85 не обнаружено.")
 
     if result.mode == "lebail":
+        atom_rows = []
         st.info("В режиме **Le Bail** атомные координаты и тепловые факторы не уточняются и не включаются в отчёт.")
     else:
         atom_rows = build_atoms_rows(result, active_only=True)
@@ -787,23 +788,20 @@ def render_results_and_phases_tab(
     quick = st.session_state.get("rp_quick_report_cache")
     if not isinstance(quick, dict) or quick.get("key") != cache_key:
         exp_cache = st.session_state.get("rp_export_cache")
-        png_bytes = exp_cache.get("png") if isinstance(exp_cache, dict) else None
-        report_html = (
-            exp_cache["report_html"]
-            if (isinstance(exp_cache, dict) and exp_cache.get("report_html"))
-            else export_analysis_report_html(
-                session,
-                result,
-                issues=issues,
-                plot_png_bytes=png_bytes,
-                dpi=300,
-                style="iucr",
+        cached_html = (
+            exp_cache.get("report_html")
+            if (
+                isinstance(exp_cache, dict)
+                and exp_cache.get("report_html")
+                and isinstance(exp_cache.get("settings_key"), tuple)
+                and exp_cache["settings_key"][:2] == (session.session_name, int(result.step_id))
             )
+            else None
         )
         quick = {
             "key": cache_key,
             "summary_csv": export_summary_csv(rows),
-            "report_html": report_html,
+            "report_html": cached_html,
             "fit_curves_csv": export_fit_curves_csv(result),
         }
         st.session_state["rp_quick_report_cache"] = quick
@@ -817,14 +815,38 @@ def render_results_and_phases_tab(
         key="dl_quick_summary_csv",
         width="stretch",
     )
-    q2.download_button(
-        "Отчёт HTML",
-        quick["report_html"],
-        file_name="report.html",
-        mime="text/html",
-        key="dl_quick_report_html",
-        width="stretch",
-    )
+    with q2:
+        if quick.get("report_html"):
+            st.download_button(
+                "Отчёт HTML",
+                quick["report_html"],
+                file_name="report.html",
+                mime="text/html",
+                key="dl_quick_report_html",
+                width="stretch",
+            )
+        else:
+            if st.button(
+                "Сформировать HTML-отчёт",
+                key="btn_gen_quick_report_html",
+                type="secondary",
+                width="stretch",
+            ):
+                exp_cache = st.session_state.get("rp_export_cache")
+                png_bytes = exp_cache.get("png") if isinstance(exp_cache, dict) else None
+                quick["report_html"] = export_analysis_report_html(
+                    session,
+                    result,
+                    issues=issues,
+                    plot_png_bytes=png_bytes,
+                    dpi=300,
+                    style="iucr",
+                    summary_rows=rows,
+                    atom_rows=atom_rows,
+                    radiation=radiation,
+                )
+                st.session_state["rp_quick_report_cache"] = quick
+                st.rerun()
     q3.download_button(
         "Кривые CSV",
         quick["fit_curves_csv"],
