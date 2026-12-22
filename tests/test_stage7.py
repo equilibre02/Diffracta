@@ -22,6 +22,8 @@ import tempfile
 import zipfile
 from pathlib import Path
 
+import numpy as np
+
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
@@ -163,12 +165,17 @@ def _check_atomic_esd_export_and_coupled_uiso(work_dir: Path) -> None:
         max_cycles=10,
     )
     sess.add_phase(DEFAULT_SAMPLES_DIR / "zif-8.cif", name="ZIF-8")
+    # Пошаговый прогрев (Фон+Scale -> Ячейка+Zero -> Size=0.1) предотвращает коллапс Size -> 0.001 мкм
+    # и нестабильность coupled U_iso, из-за которых на холодном старте в GSAS-II срабатывал
+    # RuntimeWarning (GSASIIstrMath.py:49: invalid value encountered in arcsin).
     sess.set_background(n_coeffs=8, refine=True)
     sess.set_scale_refinement(True)
+    sess.run_refinement("Шаг 1: Фон + Scale")
     sess.set_cell_refinement(True)
     sess.set_zero_shift(True)
-    sess.set_profile_refinement(refine_size=True, size_value=0.05, refine_mustrain=False)
-    sess.run_refinement("Базовый профиль перед U_iso")
+    sess.run_refinement("Шаг 2: + Ячейка + Zero")
+    sess.set_profile_refinement(refine_size=True, size_value=0.1, refine_mustrain=False)
+    sess.run_refinement("Шаг 3: + Size")
 
     # Включаем связанное групповое уточнение U_iso (Equiv = 1 общая переменная на все 9 атомов)
     n_mod = sess.set_group_uiso_refinement("ZIF-8", refine_u=True, coupled=True)
@@ -178,9 +185,13 @@ def _check_atomic_esd_export_and_coupled_uiso(work_dir: Path) -> None:
     res = sess.run_refinement("Связанный общий U_iso (Equiv)", max_cycles=5, damping=0.4)
     auiso_vars = [k for k in res.all_refined_params if "::AUiso:" in k]
     assert len(auiso_vars) == 1, f"Ожидалась ровно 1 общая переменная AUiso, найдено: {auiso_vars}"
+    assert np.all(np.isfinite(res.y_calc)) and np.all(np.isfinite(res.y_diff))
+    cov_mat = np.asarray(sess.gpx.data.get("Covariance", {}).get("data", {}).get("covMatrix", []), dtype=float)
+    assert cov_mat.size > 0 and np.all(np.isfinite(cov_mat))
 
     atoms = sess.get_atoms("ZIF-8")
     assert len(atoms) == 9
+    assert all(math.isfinite(a.u_iso) for a in atoms)
     u_vals = {round(a.u_iso, 6) for a in atoms}
     assert len(u_vals) == 1, f"Все атомы при Equiv должны иметь общий U_iso, получено: {u_vals}"
     assert all(a.u_iso_esd is not None and a.u_iso_esd > 0.0 for a in atoms), (
@@ -222,13 +233,22 @@ def _check_atomic_esd_export_and_coupled_uiso(work_dir: Path) -> None:
             str(testinp_dir / "PBSO4.XRA"), str(testinp_dir / "INST_XRY.PRM"), fmthint="GSAS powder"
         )
         ph0 = gpx_pb.add_phase(str(testinp_dir / "PbSO4-Wyckoff.cif"), phasename="PbSO4", histograms=[h1])
+        # Пошаговый прогрев PbSO4 (Фон+Scale -> Cell -> XU): одновременное включение всех флагов
+        # на холодном старте вызывало расходимость Marquardt (U_iso(O) > 300 Å²) и RuntimeWarning
+        # в GSASIIstrMath.py:1275 (overflow encountered in exp для biso = -SQfactor * U_iso).
         h1.set_refinements({"Limits": [16.0, 110.0], "Background": {"no. coeffs": 6, "refine": True}})
-        ph0.set_refinements({"Cell": True, "Atoms": {"all": "XU"}})
         gpx_pb.set_Controls("cycles", 5)
+        gpx_pb.do_refinements([{}])
+        ph0.set_refinements({"Cell": True})
+        gpx_pb.do_refinements([{}])
+        ph0.set_refinements({"Atoms": {"all": "XU"}})
         gpx_pb.do_refinements([{}])
         pb_sess = RietveldSession("stage7_pbso4_atoms", workspace_root=work_dir)
         pb_sess.load_gpx(pb_dir / "pb_atoms.gpx", copy_into_session=False)
+        pb_res = pb_sess.get_results(step_id=1)
+        assert np.all(np.isfinite(pb_res.y_calc)) and np.all(np.isfinite(pb_res.y_diff))
         pb_atoms = pb_sess.get_atoms("PbSO4")
+        assert all(math.isfinite(a.u_iso) for a in pb_atoms)
         assert any(a.x_esd is not None and a.x_esd > 0 for a in pb_atoms), (
             "Для PbSO4 с флагами 'XU' в get_atoms() должны быть непустые x_esd!"
         )

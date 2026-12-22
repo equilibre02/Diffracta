@@ -26,7 +26,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Iterable, Optional
 
 import matplotlib
 
@@ -792,18 +792,6 @@ _LATEX_TOKEN_MAP: dict[str, str] = {
     "U_eq": r"$U_{\mathrm{eq}}$",
     "B_iso": r"$B_{\mathrm{iso}}$",
     "μ_eff": r"$\mu_{\mathrm{eff}}$",
-    "10^-6": r"$10^{-6}$",
-    "10⁻⁶": r"$10^{-6}$",
-    "× 10⁰": r"$\times 10^{0}$",
-    "× 10¹": r"$\times 10^{1}$",
-    "× 10²": r"$\times 10^{2}$",
-    "× 10³": r"$\times 10^{3}$",
-    "× 10⁴": r"$\times 10^{4}$",
-    "× 10⁵": r"$\times 10^{5}$",
-    "× 10⁶": r"$\times 10^{6}$",
-    "× 10⁷": r"$\times 10^{7}$",
-    "× 10⁸": r"$\times 10^{8}$",
-    "× 10⁹": r"$\times 10^{9}$",
     "2θ": r"$2\theta$",
     "Å³": r"\AA{}$^{3}$",
     "Å²": r"\AA{}$^{2}$",
@@ -844,14 +832,63 @@ _LATEX_TOKEN_MAP: dict[str, str] = {
     "_": r"\_",
 }
 
+_SUPERSCRIPT_TO_ASCII: dict[str, str] = {
+    "⁰": "0",
+    "¹": "1",
+    "²": "2",
+    "³": "3",
+    "⁴": "4",
+    "⁵": "5",
+    "⁶": "6",
+    "⁷": "7",
+    "⁸": "8",
+    "⁹": "9",
+    "⁻": "-",
+    "⁺": "+",
+}
+_CYRILLIC_RE: re.Pattern[str] = re.compile(r"[А-Яа-яЁё]")
+
+
+def _superscript_to_ascii(sup: str) -> str:
+    return "".join(_SUPERSCRIPT_TO_ASCII.get(ch, ch) for ch in sup)
+
+
 _LATEX_SINGLE_PASS_RE: re.Pattern[str] = re.compile(
-    "|".join(re.escape(k) for k in sorted(_LATEX_TOKEN_MAP, key=len, reverse=True))
+    r"(?P<times_pow10>×\s*10(?P<times_exp>[⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻]+))"
+    r"|(?P<pow10_uni>10(?P<uni_exp>[⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻]+))"
+    r"|(?P<pow10_ascii>10\^(?P<ascii_exp>[+-]?\d+))"
+    r"|"
+    + "|".join(re.escape(k) for k in sorted(_LATEX_TOKEN_MAP, key=len, reverse=True))
 )
+
+
+def _escape_latex_match(match: re.Match[str]) -> str:
+    times_exp = match.group("times_exp")
+    if times_exp is not None:
+        return rf"$\times 10^{{{_superscript_to_ascii(times_exp)}}}$"
+    uni_exp = match.group("uni_exp")
+    if uni_exp is not None:
+        return rf"$10^{{{_superscript_to_ascii(uni_exp)}}}$"
+    ascii_exp = match.group("ascii_exp")
+    if ascii_exp is not None:
+        return rf"$10^{{{ascii_exp}}}$"
+    return _LATEX_TOKEN_MAP[match.group(0)]
 
 
 def _escape_latex(text: str) -> str:
     """Однопроходно экранирует спецсимволы LaTeX и переводит научные метки в корректный math mode."""
-    return _LATEX_SINGLE_PASS_RE.sub(lambda m: _LATEX_TOKEN_MAP[m.group(0)], str(text))
+    return _LATEX_SINGLE_PASS_RE.sub(_escape_latex_match, str(text))
+
+
+def _latex_preamble_comments(texts: Iterable[str]) -> list[str]:
+    """Формирует информационные комментарии о требуемых пакетах/компиляторе перед LaTeX-таблицей."""
+    comments = [r"% Requires \usepackage{booktabs}."]
+    if any(_CYRILLIC_RE.search(str(t)) for t in texts):
+        comments.append(
+            r"% Contains Cyrillic text: compile with XeLaTeX/LuaLaTeX (fontspec) "
+            r"or pdfLaTeX with \usepackage[T2A]{fontenc}\usepackage[utf8]{inputenc}\usepackage[russian]{babel}."
+        )
+    return comments
 
 
 def export_summary_latex(
@@ -861,7 +898,10 @@ def export_summary_latex(
     output_path: Optional[Path] = None,
 ) -> str:
     """Генерирует готовую LaTeX-таблицу в стиле `booktabs` для научной статьи."""
-    lines = [
+    text_samples = [caption]
+    for row in rows:
+        text_samples.extend((row.section, row.parameter, row.value_str, row.unit))
+    lines = _latex_preamble_comments(text_samples) + [
         r"\begin{table}[htbp]",
         r"  \centering",
         f"  \\caption{{{_escape_latex(caption)}}}",
@@ -995,7 +1035,10 @@ def export_atoms_latex(
     output_path: Optional[Path] = None,
 ) -> str:
     """Экспортирует таблицу атомных координат и U_iso/U_eq в LaTeX (`booktabs`)."""
-    lines = [
+    text_samples = [caption]
+    for r in rows:
+        text_samples.extend((r.phase, r.label))
+    lines = _latex_preamble_comments(text_samples) + [
         r"\begin{table}[htbp]",
         r"  \centering",
         f"  \\caption{{{_escape_latex(caption)}}}",

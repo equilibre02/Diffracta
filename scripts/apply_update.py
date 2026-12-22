@@ -21,6 +21,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import urllib.error
 import urllib.request
 import zipfile
 from datetime import datetime
@@ -36,6 +37,7 @@ from core.updater import (
     check_for_updates,
     is_allowed_github_url,
     is_newer_version,
+    open_github_https_url,
     resolve_github_repo,
 )
 
@@ -738,7 +740,11 @@ def _download_file(
         method="GET",
     )
     dest = Path(dest_path)
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    try:
+        resp_cm = open_github_https_url(req, timeout=timeout)
+    except urllib.error.URLError as exc:
+        raise UpdateError(f"Ошибка загрузки {url!r}: {exc}") from exc
+    with resp_cm as resp:
         geturl_fn = getattr(resp, "geturl", None)
         if callable(geturl_fn):
             final_url = geturl_fn()

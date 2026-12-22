@@ -63,13 +63,21 @@ from core.gsas_engine import (
     ParamValue,
     PhaseResults,
     RefinementResult,
+    are_cell_angles_symmetry_fixed,
 )
 from core.phase_analysis import (
     analyze_reflection_texture,
     detect_experimental_peaks,
     export_peaks_csv,
 )
-from core.updater import check_for_updates, is_allowed_github_url, is_newer_version, parse_semver
+from core.updater import (
+    _SafeGitHubRedirectHandler,
+    check_for_updates,
+    is_allowed_github_url,
+    is_newer_version,
+    open_github_https_url,
+    parse_semver,
+)
 from core.version import APP_NAME, APP_VERSION, ENV_SCHEMA_VERSION
 from ui.plots import build_diffraction_figure, build_raw_diffraction_figure
 from ui.styles import THEME_TOKENS, build_theme_css
@@ -238,10 +246,13 @@ def test_unit_exporter_formatting_and_escaping() -> None:
     assert format_val_esd(12345.0, 145.0) == "1.235(15) × 10⁴"
     assert format_val_esd(90.0, None, fixed_suffix=True, fixed_decimals=2) == "90.00 (fix)"
 
-    # LaTeX math mode и экранирование Markdown/HTML
+    # LaTeX math mode и экранирование Markdown/HTML (включая многозначные и отрицательные степени 10)
     tex_chi = _escape_latex("χ² / R_F² / R_wp (×10⁻⁶)")
     assert r"\textbackslash" not in tex_chi
     assert r"$\chi^{2}$" in tex_chi and r"$R_{F}^{2}$" in tex_chi and r"$R_{\mathrm{wp}}$" in tex_chi
+    assert r"$\times 10^{-6}$" in tex_chi
+    assert _escape_latex("1.2(2) × 10¹⁰") == r"1.2(2) $\times 10^{10}$"
+    assert _escape_latex("3.4(5) × 10⁻²") == r"3.4(5) $\times 10^{-2}$"
     assert _escape_markdown_cell("A|B\nC") == r"A\|B C"
     assert "&lt;script&gt;" in format_scientific_html("<script>R_wp</script>")
 
@@ -253,6 +264,8 @@ def test_unit_exporter_formatting_and_escaping() -> None:
     atoms_md = export_atoms_markdown(atom_rows)
     curves_csv = export_fit_curves_csv(res)
     assert "Sample\\|1" in md
+    assert r"% Requires \usepackage{booktabs}." in tex
+    assert "XeLaTeX/LuaLaTeX" in tex
     assert r"\toprule" in tex and r"\bottomrule" in tex
     assert "Ti1" in atoms_md
     assert curves_csv.startswith(b"\xef\xbb\xbf")
@@ -429,3 +442,105 @@ def test_unit_plots_svg_ticks_and_styles() -> None:
     assert APP_NAME == "Diffracta"
     assert ENV_SCHEMA_VERSION == 1
     assert isinstance(APP_VERSION, str) and len(APP_VERSION) >= 5
+
+
+def test_unit_safe_github_redirect_blocks_before_request(tmp_path: Path) -> None:
+    import email.message
+    import urllib.error
+    import urllib.request
+    import urllib.response
+
+    handler = _SafeGitHubRedirectHandler()
+    init_req = urllib.request.Request("https://github.com/equilibre02/Diffracta/releases/download/v1.1.0/app.zip")
+    hdrs = email.message.Message()
+
+    # 1. Прямая проверка _SafeGitHubRedirectHandler
+    with pytest.raises(urllib.error.URLError, match="до перехода"):
+        handler.redirect_request(init_req, None, 302, "Found", hdrs, "http://github.com/downgrade.zip")
+    with pytest.raises(urllib.error.URLError, match="до перехода"):
+        handler.redirect_request(init_req, None, 302, "Found", hdrs, "https://evil.example/payload.zip")
+    allowed_req = handler.redirect_request(
+        init_req, None, 302, "Found", hdrs, "https://objects.githubusercontent.com/asset.zip"
+    )
+    assert allowed_req is not None and allowed_req.full_url == "https://objects.githubusercontent.com/asset.zip"
+
+    # 2. Сквозная проверка open_github_https_url(), _download_file() и check_for_updates():
+    #    редирект на http:// или чужой хост блокируется ДО отправки второго HTTP-запроса.
+    def _make_redirect_mock(redirect_map: dict[str, str], body_map: dict[str, bytes]):
+        visited: list[str] = []
+
+        def _fake_open(_self, req, *_args, **_kwargs):
+            url = req.full_url if isinstance(req, urllib.request.Request) else str(req)
+            visited.append(url)
+            if url in redirect_map:
+                h = email.message.Message()
+                h["Location"] = redirect_map[url]
+                resp = urllib.response.addinfourl(io.BytesIO(b""), h, url, code=302)
+                resp.msg = "Found"
+                return resp
+            payload = body_map.get(url, b"OK_PAYLOAD")
+            h = email.message.Message()
+            h["Content-Length"] = str(len(payload))
+            resp = urllib.response.addinfourl(io.BytesIO(payload), h, url, code=200)
+            resp.msg = "OK"
+            return resp
+
+        return visited, _fake_open
+
+    src_url = "https://github.com/equilibre02/Diffracta/releases/download/v1.1.0/app.zip"
+    for bad_target in ("http://github.com/downgrade.zip", "https://evil.example/hijack.zip"):
+        visited, fake_open = _make_redirect_mock({src_url: bad_target}, {})
+        with (
+            patch.object(urllib.request.HTTPSHandler, "https_open", fake_open),
+            patch.object(urllib.request.HTTPHandler, "http_open", fake_open),
+        ):
+            with pytest.raises(urllib.error.URLError, match="до перехода"):
+                open_github_https_url(src_url, timeout=5.0)
+        assert visited == [src_url], f"Запрос ушёл на запрещённый редирект {bad_target}: {visited}"
+
+        visited_dl, fake_open_dl = _make_redirect_mock({src_url: bad_target}, {})
+        with (
+            patch.object(urllib.request.HTTPSHandler, "https_open", fake_open_dl),
+            patch.object(urllib.request.HTTPHandler, "http_open", fake_open_dl),
+        ):
+            with pytest.raises(apply_update_mod.UpdateError, match="до перехода"):
+                apply_update_mod._download_file(src_url, tmp_path / "blocked.zip", user_agent="test")
+        assert visited_dl == [src_url]
+
+    api_url = "https://api.github.com/repos/equilibre02/Diffracta/releases/latest"
+    visited_api, fake_open_api = _make_redirect_mock({api_url: "https://evil.example/api"}, {})
+    with (
+        patch.object(urllib.request.HTTPSHandler, "https_open", fake_open_api),
+        patch.object(urllib.request.HTTPHandler, "http_open", fake_open_api),
+    ):
+        chk_res = check_for_updates(repo="equilibre02/Diffracta", current_version="1.0.0")
+    assert chk_res.status == "offline" and "до перехода" in chk_res.error_message
+    assert visited_api == [api_url]
+
+    # Разрешённый HTTPS-редирект на objects.githubusercontent.com проходит
+    ok_target = "https://objects.githubusercontent.com/ok.zip"
+    visited_ok, fake_open_ok = _make_redirect_mock({src_url: ok_target}, {ok_target: b"ZIP_BYTES"})
+    with (
+        patch.object(urllib.request.HTTPSHandler, "https_open", fake_open_ok),
+        patch.object(urllib.request.HTTPHandler, "http_open", fake_open_ok),
+    ):
+        with open_github_https_url(src_url, timeout=5.0) as resp:
+            assert resp.read() == b"ZIP_BYTES"
+            assert resp.geturl() == ok_target
+    assert visited_ok == [src_url, ok_target]
+
+
+def test_unit_cell_angles_symmetry_fixed_rhombohedral_vs_hexagonal() -> None:
+    assert are_cell_angles_symmetry_fixed("m-3m", 90.0, 90.0, 90.0, "I -4 3 m") is True
+    assert are_cell_angles_symmetry_fixed("4/mmm", 90.0, 90.0, 90.0, "P 4/m m m") is True
+    assert are_cell_angles_symmetry_fixed("mmm", 90.0, 90.0, 90.0, "P n m a") is True
+    assert are_cell_angles_symmetry_fixed("6/mmm", 90.0, 90.0, 120.0, "P 63/m m c") is True
+    assert are_cell_angles_symmetry_fixed("3m1", 90.0, 90.0, 120.0, "R -3 c") is True
+
+    # Ромбоэдрическая установка тригональной системы — углы уточняются!
+    assert are_cell_angles_symmetry_fixed("3mR", 55.3, 55.3, 55.3, "R -3 c r") is False
+    assert are_cell_angles_symmetry_fixed("3R", 78.2, 78.2, 78.2, "R 3 r") is False
+    assert are_cell_angles_symmetry_fixed("3m", 85.0, 85.0, 85.0, "R 3 m") is False
+    assert are_cell_angles_symmetry_fixed("3m1", 90.0, 90.0, 120.0, "R -3 c r") is False
+    assert are_cell_angles_symmetry_fixed("2/m", 90.0, 102.5, 90.0, "P 1 21/c 1") is False
+    assert are_cell_angles_symmetry_fixed("-1", 80.0, 85.0, 92.0, "P -1") is False

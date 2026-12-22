@@ -36,6 +36,41 @@ ALLOWED_GITHUB_HOSTS: frozenset[str] = frozenset(
     }
 )
 MAX_API_RESPONSE_BYTES: int = 2 * 1024 * 1024
+_ORIG_URLOPEN = urllib.request.urlopen
+
+
+class _SafeGitHubRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Отклоняет любые HTTP-редиректы на не-HTTPS или неразрешённые хосты ДО отправки запроса."""
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> Optional[urllib.request.Request]:
+        resolved_url = urllib.parse.urljoin(req.full_url, str(newurl))
+        if not is_allowed_github_url(resolved_url):
+            raise urllib.error.URLError(
+                f"Небезопасный редирект на неразрешённый адрес отклонён до перехода: {resolved_url!r}"
+            )
+        return super().redirect_request(req, fp, code, msg, headers, resolved_url)
+
+
+def open_github_https_url(req: urllib.request.Request | str, timeout: float = 30.0) -> Any:
+    """Открывает URL из allowlist GitHub с предварительной проверкой каждого HTTP-редиректа."""
+    target_url = req.full_url if isinstance(req, urllib.request.Request) else str(req)
+    if not is_allowed_github_url(target_url):
+        raise urllib.error.URLError(
+            f"Недопустимый URL (разрешён только HTTPS с официальных хостов GitHub): {target_url!r}"
+        )
+    # Сохраняем совместимость с существующими тестами, подменяющими urllib.request.urlopen
+    if urllib.request.urlopen is not _ORIG_URLOPEN:
+        return urllib.request.urlopen(req, timeout=float(timeout))
+    opener = urllib.request.build_opener(_SafeGitHubRedirectHandler())
+    return opener.open(req, timeout=float(timeout))
 
 
 def is_allowed_github_url(url: Optional[str]) -> bool:
@@ -234,7 +269,7 @@ def check_for_updates(
     )
 
     try:
-        with urllib.request.urlopen(req, timeout=float(timeout)) as resp:
+        with open_github_https_url(req, timeout=float(timeout)) as resp:
             geturl_fn = getattr(resp, "geturl", None)
             if callable(geturl_fn):
                 final_url = geturl_fn()

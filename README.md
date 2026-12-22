@@ -1,12 +1,12 @@
 # Diffracta
 
-Локальное автономное веб-приложение (**v1.0.0**) для пошагового полнопрофильного уточнения порошковых рентгенограмм (**PXRD**) методами **Ритвельда** и **Ле Беля** на базе официального расчётного движка **GSAS-II (`GSASIIscriptable`)**.
+Локальное автономное веб-приложение (**v1.1.0**) для пошагового полнопрофильного уточнения порошковых рентгенограмм (**PXRD**) методами **Ритвельда** и **Ле Беля** на базе официального расчётного движка **GSAS-II (`GSASIIscriptable`)**.
 
 ---
 
 ## Основные возможности
 - **Реальный движок `GSASIIscriptable`:** вся математика Ритвельда/Ле Беля, расчёт структурных факторов, ковариационной матрицы и ESD выполняются в настоящем проекте `.gpx` без заглушек и самописных аппроксимаций.
-- **Поддержка экспериментальных форматов и FullProf `.irf`:** автоматический парсер `.txt` (включая ДРОН-8Т, UTF-8 / Windows-1251, точка/запятая, авторазворот убывающих углов $2\theta$), всех распространённых диалектов `.dat` (ДРОН-8Т `.dat`, GSAS `BANK CONST/FXYE`, FullProf `INS=0/1` включая округлённый шаг, табличные `2θ I [esd]`, фортрановские `D/d`, кириллические имена файлов без коллизий, защита от бинарных `.dat`), `.xy` / `.xye` с пуассоновскими ошибками $\sigma = \sqrt{\max(I, 1)}$, выбор рентгеновского излучения в UI (`Авто`, `Cu/Co/Fe/Mo/Cr Kα`, ручной ввод $\lambda_1, \lambda_2, R$), пересчёт `.irf` (`NPROF=7`, `NPROF=5`) в `.instprm` GSAS-II и опция «Без файла `.irf` (базовый профиль)».
+- **Поддержка экспериментальных форматов и FullProf `.irf`:** автоматический парсер `.txt` (включая ДРОН-8Т, UTF-8 / Windows-1251, точка/запятая, авторазворот убывающих углов $2\theta$), всех распространённых диалектов `.dat` (ДРОН-8Т `.dat`, GSAS `BANK CONST/FXYE`, FullProf `INS=0` включая округлённый шаг — неоднозначные 2-значные файлы `INS=1` намеренно отклоняются с `ValueError` и рекомендацией экспорта в `.xye` или GSAS `BANK (ESD/FXYE)`, табличные `2θ I [esd]`, фортрановские `D/d`, кириллические имена файлов без коллизий, защита от бинарных `.dat`), `.xy` / `.xye` с пуассоновскими ошибками $\sigma = \sqrt{\max(I, 1)}$, выбор рентгеновского излучения в UI (`Авто`, `Cu/Co/Fe/Mo/Cr Kα`, ручной ввод $\lambda_1, \lambda_2, R$), пересчёт `.irf` (`NPROF=7`, `NPROF=5`) в `.instprm` GSAS-II и опция «Без файла `.irf` (базовый профиль)».
 - **Персистентность и импорт проектов `.gpx`:** сохранение метаданных истории (`history_meta.json`), повторное открытие существующих сессий из `workspace/` и импорт внешних файлов `.gpx` через боковую панель с полным восстановлением состояния и отката `Undo`.
 - **Полный набор параметров (уровень FullProf):**
   - диапазон $2\theta$ (`Limits`), исключённые области $2\theta$ (`Excluded Regions`), полиномиальный фон Чебышева (`3..24`) и фоновые пики (`BackPeak`) для аморфного гало;
@@ -28,7 +28,7 @@
 ## Установка и запуск (Windows 11)
 
 ### Способ 1. Для лаборатории — без установки Python (рекомендуется)
-1. Перейдите в раздел **GitHub Releases** и скачайте архив **`Diffracta-v1.0.0-Windows-Portable.zip`**.
+1. Перейдите в раздел **GitHub Releases** и скачайте архив **`Diffracta-v1.1.0-Windows-Portable.zip`**.
 2. Распакуйте архив в папку без кириллицы и пробелов (например, `D:\Diffracta\`).
 3. Двойным кликом запустите **`run.bat`** — при первом запуске автоматически выполнится настройка портативной среды (15–30 секунд), после чего откроется веб-интерфейс на `http://localhost:8501`.
 
@@ -43,7 +43,7 @@ cd Diffracta
    ```
 2. Запустите **`run.bat`** (или `conda activate rietveld_app` и `streamlit run app.py`).
 
-> **Важно:** `gsas2pkg 5.1.0` собран под `Python 3.11` и `NumPy 1.26.*` — сохраняйте версии из [`environment.yml`](environment.yml).
+> **Важно:** `gsas2pkg 5.1.0` собран под `Python 3.11` и `NumPy 1.26.*` (также зафиксировано `pyarrow>=15,<23`; GitHub Actions CI проверяет pure-Python стек с `pyarrow<23` и `numpy<2`) — сохраняйте версии из [`environment.yml`](environment.yml). При создании среды `gsas2pkg=5.1.0` подтягивает актуальную ревизию ядра GSAS-II из Git; для воспроизводимых сборок зафиксируйте точный коммит командой `git -C "%CONDA_PREFIX%\GSAS-II" rev-parse HEAD` (и при необходимости переключитесь через `git -C "%CONDA_PREFIX%\GSAS-II" checkout <commit>`).
 
 ---
 
@@ -53,7 +53,7 @@ Diffracta полностью автономна и работает без до�
 
 Чтобы обновить только код приложения (без повторного скачивания `env/` и **без затрагивания `workspace/` и `data/`**):
 1. Закройте окно приложения.
-2. Запустите **`update.bat`** в папке Diffracta (либо `update.bat --zip путь\к\Diffracta-vX.Y.Z-AppCode.zip` для офлайн-обновления).
+2. Запустите **`update.bat`** в папке Diffracta (либо `update.bat --zip путь\к\Diffracta-vX.Y.Z-AppCode.zip --checksums путь\к\SHA256SUMS.txt` для офлайн-обновления). Для сетевого обновления через GitHub Releases проверка `SHA256SUMS.txt` обязательна.
 
 Апдейтер автоматически:
 - проверит контрольную сумму `SHA256` и совместимость `ENV_SCHEMA_VERSION`;
@@ -105,9 +105,9 @@ python scripts/build_release.py --code-only
 python scripts/build_release.py --with-portable --env-dir path\to\env
 ```
 
-Архивы сохраняются в `dist/release_v1.0.0/`. При публикации нового **GitHub Release** прикрепите 3 файла:
-1. `Diffracta-v1.0.0-Windows-Portable.zip` — полная автономная сборка для Windows 11 (не требует Python);
-2. `Diffracta-v1.0.0-AppCode.zip` — лёгкий архив кода для `update.bat`;
+Архивы сохраняются в `dist/release_v1.1.0/`. При публикации нового **GitHub Release** прикрепите 3 файла:
+1. `Diffracta-v1.1.0-Windows-Portable.zip` — полная автономная сборка для Windows 11 (не требует Python);
+2. `Diffracta-v1.1.0-AppCode.zip` — лёгкий архив кода для `update.bat`;
 3. `SHA256SUMS.txt` — контрольные суммы для автоматической верификации.
 
 ---
@@ -117,7 +117,7 @@ python scripts/build_release.py --with-portable --env-dir path\to\env
 ```text
 ├── .streamlit/config.toml      # Базовая палитра Diffracta Dark и автономные настройки
 ├── core/
-│   ├── version.py              # Единый источник бренда, версии (1.0.0) и ENV_SCHEMA_VERSION
+│   ├── version.py              # Единый источник бренда, версии (1.1.0) и ENV_SCHEMA_VERSION
 │   ├── updater.py              # Офлайн-безопасная фоновая проверка обновлений (GitHub Releases)
 │   ├── dron_parser.py          # Парсер .txt (вкл. ДРОН-8Т), .dat (4 диалекта), .xy/.xye, пресеты λ и .irf -> .instprm
 │   ├── gsas_engine.py          # Обёртка над GSASIIscriptable, геометрии съёмки, бэкапы .gpx, Undo, параметры FullProf
@@ -132,19 +132,22 @@ python scripts/build_release.py --with-portable --env-dir path\to\env
 │   └── components.py           # KPI-карточки, нативные таблицы, диагностика, фазовый скрининг, атомы, справочник
 ├── scripts/
 │   ├── apply_update.py         # Безопасный CLI-апдейтер с SHA256, ENV_SCHEMA_VERSION, бэкапом и автооткатом
-│   └── build_release.py        # Сборщик релизных архивов AppCode.zip, Windows-Portable.zip и SHA256SUMS.txt
+│   ├── build_release.py        # Сборщик релизных архивов AppCode.zip, Windows-Portable.zip и SHA256SUMS.txt
+│   └── find_env.bat            # Единый помощник поиска портативной / conda-среды для .bat-сценариев
 ├── data/
 │   └── instruments/            # Приборные файлы .irf [строго Read-Only]
 ├── docs/PLAN.md                # Журнал этапов разработки
 ├── tests/
 │   ├── fixtures/samples/       # Тестовые образцы для автотестов (не входят в релиз и prod UI)
-│   └── test_stage1..13*.py     # Полный набор автотестов этапов 1..13 (pytest и автономный запуск)
+│   ├── unit/                   # Быстрые pure-Python unit-тесты без GSAS-II (CI)
+│   └── test_stage1..16*.py     # Интеграционные и регрессионные тесты с GSAS-II (изолированы в tmp_path)
 ├── app.py                      # Главное приложение Streamlit
 ├── environment.yml             # Спецификация conda-среды rietveld_app
 ├── install.bat                 # Установщик среды rietveld_app на Windows 11
 ├── run.bat                     # Умный запуск на Windows 11 (.\env\ или conda rietveld_app)
 ├── update.bat                  # Безопасное обновление кода на Windows 11
-├── LICENSE                     # Лицензия MIT + Third-Party Notice (GSAS-II)
+├── LICENSE                     # Чистая лицензия MIT (Diffracta)
+├── NOTICE                      # Атрибуция сторонних компонентов и цитирование GSAS-II
 └── CHANGELOG.md                # История версий (Keep a Changelog)
 ```
 
@@ -158,7 +161,7 @@ pytest tests/ -v
 
 ## Лицензия и цитирование
 
-Исходный код **Diffracta** распространяется под лицензией **MIT** (см. [`LICENSE`](LICENSE)).
+Исходный код **Diffracta** распространяется под лицензией **MIT** (см. [`LICENSE`](LICENSE)); атрибуция сторонних компонентов и GSAS-II вынесена в [`NOTICE`](NOTICE).
 
 Расчётное ядро **GSAS-II** распространяется отдельно под собственной лицензией (UChicago Argonne, LLC). При использовании результатов расчётов в научных публикациях обязательно цитируйте GSAS-II:
 

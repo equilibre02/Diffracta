@@ -52,6 +52,50 @@ GEOMETRY_OPTIONS: dict[str, str] = {
 # Константа перевода U_iso -> B_iso (B_iso = 8 * pi^2 * U_iso)
 EIGHT_PI_SQ: float = 8.0 * math.pi * math.pi
 
+
+def are_cell_angles_symmetry_fixed(
+    laue: str,
+    alpha: float,
+    beta: float,
+    gamma: float,
+    space_group: str = "",
+) -> bool:
+    """Определяет, зафиксированы ли углы ячейки α, β, γ симметрией (для fallback без ковариации).
+
+    Для кубической, тетрагональной и орторомбической систем углы всегда фиксированы (90°).
+    Для тригональной/гексагональной систем углы считаются фиксированными только в гексагональной
+    установке (α=β=90°, γ=120°); в ромбоэдрической установке (3R/3mR, 'R ... r' или α=β=γ≠90°)
+    углы уточняются.
+    """
+    laue_norm = str(laue or "").strip().lower().replace("-", "")
+    sg_norm = str(space_group or "").strip().lower()
+
+    if laue_norm in (
+        "m3",
+        "m3m",
+        "4/m",
+        "4/mmm",
+        "mmm",
+        "cubic",
+        "tetragonal",
+        "orthorhombic",
+    ):
+        return True
+
+    if laue_norm in ("3r", "3mr", "rhombohedral") or sg_norm.endswith(" r"):
+        return False
+
+    if laue_norm in ("6/m", "6/mmm", "hexagonal", "3", "3m", "3m1", "31m", "trigonal"):
+        if not (math.isfinite(alpha) and math.isfinite(beta) and math.isfinite(gamma)):
+            return False
+        return (
+            abs(alpha - 90.0) < 1e-3
+            and abs(beta - 90.0) < 1e-3
+            and abs(gamma - 120.0) < 1e-3
+        )
+
+    return False
+
 _GSAS_MODULES_CACHE: Optional[tuple[Any, Any]] = None
 _GSAS_LOCK: threading.RLock = threading.RLock()
 
@@ -2975,8 +3019,13 @@ class RietveldSession:
                     return ParamValue(val, None, False)
                 return ParamValue(val, None, False if fixed_angle_if_no_cov else True)
 
-            laue_norm = laue.strip().lower().replace("-", "")
-            ortho_angles_fixed = laue_norm in ("m3", "m3m", "4/m", "4/mmm", "mmm", "6/m", "6/mmm", "3", "3m", "3m1", "31m", "cubic", "tetragonal", "orthorhombic", "hexagonal")
+            ortho_angles_fixed = are_cell_angles_symmetry_fixed(
+                laue=laue,
+                alpha=float(cell_vals["angle_alpha"]),
+                beta=float(cell_vals["angle_beta"]),
+                gamma=float(cell_vals["angle_gamma"]),
+                space_group=sp_grp,
+            )
 
             cell_params = CellParameters(
                 a=_cell_pv("length_a"),
